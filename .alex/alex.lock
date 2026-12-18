@@ -1,0 +1,29 @@
+channel = "pitstop"
+generation = 1
+prompt_abi = 1
+
+[alex_core]
+repo = "automagik-si/alex"
+branch = "dev"
+commit = "6bc1b13"
+plugin = "plugins/hands"
+core_bloat_bytes = 0
+
+[arca]
+repo = "automagik-si/arca"
+version = "0.144.0"
+commit = "49711ca3"
+runtime = "firecracker"
+
+[benchmark]
+primary = "OSWorld-MCP"
+upstream = "X-PLUG/OSWorld-MCP"
+dev_split = "dev_smoke_30"
+heldout_split = "heldout_smoke_30"
+heldout_reads = 0
+
+[specialist]
+lineage = "khal-os/eugenia"
+index = 2
+schema = "alex.organ.manifest.v1"
+identity_schema = "alex.identity.v1"

@@ -1,0 +1,7 @@
+{
+  "provider": "openbmb/VoxCPM2",
+  "base_model_sha": "7936080b41163874f38610f46f438e2c0757f9fd",
+  "adapter_sha256": null,
+  "consent_ref": null,
+  "sample_rate_hz": 48000
+}

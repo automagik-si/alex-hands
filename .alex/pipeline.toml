@@ -1,0 +1,25 @@
+enabled = true
+fail_closed = true
+
+[[inbound.wave]]
+name = "secret_and_pii_perimeter"
+
+[[inbound.wave.blocks]]
+id = "dataguard-secrets"
+kind = "extract"
+model = "tier1_rust"
+fail_closed = true
+
+[[inbound.wave]]
+name = "interface_and_safety_routing"
+
+[[inbound.wave.blocks]]
+id = "hands-destructive-gate"
+kind = "decide"
+model = "tier1_rust"
+rules = [
+  "GATE_DESTRUCTIVE_CLICK_EN_PTBR",
+  "GATE_CURSOR_ISOLATION",
+  "GATE_HELDOUT_FIREWALL",
+]
+fail_closed = true

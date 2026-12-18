@@ -1,0 +1,53 @@
+schema = "alex.organ.manifest.v1"
+
+[organ]
+id = "alex-hands"
+version = "0.1.0"
+display_name = "Alex Hands"
+description = "Desktop-control specialist organ: hybrid CLI/MCP/CDP/AX/GUI workflows, multiview cockpit orchestration, and OSWorld-MCP benchmark execution."
+license = "Apache-2.0"
+data_tier = "OpenBenchmark"
+substrate_model = "alex-swarm"
+substrate_revision = "dev"
+
+[requires]
+capabilities = ["router.fractal.v1", "workflow.quickjs.v1", "mcp.client.v1"]
+
+[provides]
+workflows_dir = ".alex/workflows"
+tools_manifest = ".alex/tool-catalog.toml"
+prompts_dir = ".alex/prompts"
+
+[[subscribes]]
+id = "cockpit-chat"
+topics = ["alex.chat.cockpit.*"]
+priority = 900
+route_mode = "wake_fractal_router"
+declared_workflows = [
+    "desktop_task",
+    "osworld_mcp_batch",
+]
+
+[[subscribes]]
+id = "agent-wake"
+topics = ["alex.hands.wake.*"]
+priority = 850
+route_mode = "wake_fractal_router"
+declared_workflows = [
+    "desktop_task",
+    "osworld_mcp_batch",
+]
+
+[[subscribes]]
+id = "bench-trigger"
+topics = ["alex.bench.osworld_mcp.*"]
+priority = 700
+route_mode = "wake_fractal_router"
+declared_workflows = [
+    "osworld_mcp_batch",
+]
+
+[teardown]
+policy = "lifo_strict"
+drain_timeout_ms = 5000
+rollback_expert_on_detach = true

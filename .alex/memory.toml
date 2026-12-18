@@ -1,0 +1,12 @@
+# Declarative memory store specification for Alex Hands app recipes and failure diagnoses.
+dir = "memory/store"
+schema_doc = "memory/SCHEMA.md"
+
+[privacy]
+raw_pii = false
+dataguard_config = ".alex/dataguard.toml"
+sensitive_values = ["opaque_pii_token", "sandbox_fixture_value"]
+
+[secrets]
+resolution = "file-first"
+persist = false

@@ -1,0 +1,61 @@
+{
+  "schema": "alex-hands.organism.deployment/v1",
+  "metadata": {
+    "organ_id": "alex-hands",
+    "organ_version": "0.1.0",
+    "organ_display_name": "Alex Hands",
+    "organ_manifest_schema": "alex.organ.manifest.v1",
+    "identity_schema": "alex.identity.v1",
+    "lineage": "khal-os/eugenia",
+    "benchmark_primary": "OSWorld-MCP",
+    "heldout_reads": 0
+  },
+  "arca_service_template": {
+    "arca_version": "v0.144.0",
+    "template": {
+      "name": "alex",
+      "kind": "oci",
+      "runtime": "firecracker",
+      "firecracker": {
+        "role": "app",
+        "uid": 1000,
+        "gid": 1000
+      },
+      "ports": [
+        7700
+      ],
+      "health": {
+        "port": 7700,
+        "httpPath": "/_alex/healthz"
+      },
+      "data": {
+        "path": "/alex",
+        "uid": 1000,
+        "gid": 1000,
+        "size": "20GiB"
+      },
+      "env": {
+        "ALEX_DIR": "/alex",
+        "ALEX_WEB_DIR": "/usr/local/share/alex/web"
+      },
+      "secrets": [
+        "alex_daemon_token"
+      ],
+      "optionalSecrets": [
+        "alex_api_key"
+      ]
+    }
+  },
+  "pitstop": {
+    "alex_repo": "automagik-si/alex",
+    "alex_plugin": "plugins/hands",
+    "arca_repo": "automagik-si/arca",
+    "identity_repo": "automagik-si/alex-hands",
+    "target_service": "automagik-arca-alex.service",
+    "cockpit_layout": {
+      "left_mosaic_pct": 85,
+      "right_alex_strip_pct": 15,
+      "alex_url": "http://alex.localhost:18088/"
+    }
+  }
+}

@@ -1,0 +1,84 @@
+# Attested desktop-control & OSWorld-MCP tool catalog for Alex Hands.
+# Every irreversible or mutating action is explicitly marked for fail-closed gating.
+
+[attestation]
+schema_version = 1
+service = "alex-hands"
+prompt_abi = 1
+
+[[tools]]
+tool_key = "desktop_spawn"
+wire_name = "desktop_spawn"
+server_id = "alex-hands-desktop"
+unlock_phase = "execution"
+http_write = true
+irreversible = false
+passkey_required = false
+egress_hosts = ["10.218.0.1"]
+secrets = []
+
+[[tools]]
+tool_key = "desktop_list"
+wire_name = "desktop_list"
+server_id = "alex-hands-desktop"
+unlock_phase = "observation"
+http_write = false
+irreversible = false
+passkey_required = false
+egress_hosts = ["10.218.0.1"]
+secrets = []
+
+[[tools]]
+tool_key = "desktop_cdp"
+wire_name = "desktop_cdp"
+server_id = "alex-hands-desktop"
+unlock_phase = "execution"
+http_write = true
+irreversible = false
+passkey_required = false
+egress_hosts = ["10.218.0.1"]
+secrets = []
+
+[[tools]]
+tool_key = "desktop_call"
+wire_name = "desktop_call"
+server_id = "alex-hands-desktop"
+unlock_phase = "execution"
+http_write = true
+irreversible = false
+passkey_required = false
+egress_hosts = ["10.218.0.1"]
+secrets = []
+
+[[tools]]
+tool_key = "desktop_state"
+wire_name = "desktop_state"
+server_id = "alex-hands-desktop"
+unlock_phase = "observation"
+http_write = true
+irreversible = false
+passkey_required = false
+egress_hosts = ["10.218.0.1"]
+secrets = []
+
+[[tools]]
+tool_key = "desktop_navigate"
+wire_name = "desktop_navigate"
+server_id = "alex-hands-desktop"
+unlock_phase = "observation"
+http_write = true
+irreversible = false
+passkey_required = false
+egress_hosts = ["10.218.0.1"]
+secrets = []
+
+[[tools]]
+tool_key = "desktop_kill"
+wire_name = "desktop_kill"
+server_id = "alex-hands-desktop"
+unlock_phase = "teardown"
+http_write = true
+irreversible = false
+passkey_required = false
+egress_hosts = ["10.218.0.1"]
+secrets = []

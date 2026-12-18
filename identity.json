@@ -1,0 +1,23 @@
+{
+  "schema": "alex.identity.v1",
+  "name": "Alex Hands",
+  "tagline": "Fast, verifiable desktop-control specialist for hybrid GUI, AX, CDP & MCP execution",
+  "creator": {
+    "handle": "automagik-si"
+  },
+  "night": {
+    "bg": "#0b0f14",
+    "fg": "#eef2f6",
+    "accent": "#4fd1c5"
+  },
+  "day": {
+    "bg": "#f7f9fb",
+    "fg": "#182026",
+    "accent": "#0e7490"
+  },
+  "orb": [
+    "#4fd1c5",
+    "#38bdf8"
+  ],
+  "tui": "#4fd1c5"
+}

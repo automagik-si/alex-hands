@@ -1,0 +1,19 @@
+# Alex DataGuard configuration for Alex Hands.
+# Keeps credentials, tokens, cookies, and personal PII out of prompts, traces, and Git.
+
+enabled = true
+mode = "protect"
+fail_closed = true
+token_style = "hmac"
+heuristic_names = false
+
+guard = [
+  "api_key",
+  "cpf",
+  "credit_card",
+  "email",
+  "phone",
+]
+
+custom = []
+allow_unscrub_tools = []
