@@ -26,6 +26,7 @@ route_mode = "wake_fractal_router"
 declared_workflows = [
     "desktop_task",
     "osworld_mcp_batch",
+    "sentinela",
 ]
 
 [[subscribes]]
@@ -36,6 +37,15 @@ route_mode = "wake_fractal_router"
 declared_workflows = [
     "desktop_task",
     "osworld_mcp_batch",
+]
+
+[[subscribes]]
+id = "sentinela-tick"
+topics = ["alex.hands.sentinela.*", "arca.approval.pending.*"]
+priority = 800
+route_mode = "wake_fractal_router"
+declared_workflows = [
+    "sentinela",
 ]
 
 [[subscribes]]
