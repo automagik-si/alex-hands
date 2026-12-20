@@ -1,0 +1,1318 @@
+#!/usr/bin/env python3
+"""alex-desktop-mcp: Multi-agent stdio MCP server for simultaneous ephemeral desktops + hc rescue.
+
+Pair once into any MCP client (alex-mcp, Claude Code, Codex, Antigravity, Herdr) to let
+multiple concurrent agents spawn private X11/Chrome/cua-driver sandboxes on ryzen-hx-470
+with zero focus/clipboard collision, direct <20ms Chrome CDP, broadcast multiview tallies,
+and a fail-closed PT-BR + EN destructive-action gate.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hmac
+import http.server
+import io
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+_RUNTIME_DIR = Path(__file__).resolve().parent
+if str(_RUNTIME_DIR) not in sys.path:
+    sys.path.insert(0, str(_RUNTIME_DIR))
+import jepa_trajectory
+
+sys.path.insert(0, str(Path.home() / ".local" / "lib"))
+try:
+    import alex_desktop_osworld as osw_gym
+except ImportError:
+    osw_gym = None  # type: ignore[assignment]
+
+ALEX_DESKTOP = (
+    shutil.which("alex-desktop")
+    or shutil.which("alex-hands")
+    or str(Path.home() / ".local" / "bin" / "alex-desktop")
+)
+CUA_DRIVER = shutil.which("cua-driver") or str(Path.home() / ".local" / "bin" / "cua-driver")
+HC_BIN = shutil.which("hc") or str(Path.home() / ".local" / "bin" / "hc")
+STATE_DIR = Path(os.environ.get("ALEX_HOME", Path.home() / ".alex")) / "runtime" / "desktops"
+MULTIVIEW_JSON = STATE_DIR / "multiview.json"
+DEFAULT_VOID_URL = "http://127.0.0.1:7777"
+
+VOID_UI_OPS = [
+    "read_ui_state",
+    "toggle_metal",
+    "toggle_fork",
+    "toggle_25d",
+    "frame_office",
+    "open_dm",
+    "close_dm",
+    "set_draft",
+    "read_draft",
+]
+
+# Fail-closed destructive action keywords for UI clicks & messaging (PT-BR + EN)
+DESTRUCTIVE_RE = re.compile(
+    r"(?i)\b("
+    r"enviar|send|excluir|deletar|apagar|delete|remove|drop\s+table|truncate|"
+    r"pagar|comprar|transferir|pay|purchase|checkout|submit\s+order|confirmar\s+pagamento|"
+    r"publicar|publish|deploy|rm\s+-rf|push\s+--force|push\s+-f|reset\s+--hard|destroy\s+prod"
+    r")\b"
+)
+
+# Scoped safety guard for sandboxed desktop_exec commands: blocks dangerous system/host
+# shell operations without false-positiving on ordinary code words like "remove" or "delete".
+DESTRUCTIVE_EXEC_RE = re.compile(
+    r"(?i)("
+    r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+/(?:\s|$|\*)"
+    r"|\bsudo\b|\bmkfs\b|\bdd\s+if=|\bshutdown\b|\breboot\b|\bsystemctl\b"
+    r"|\b(?:curl|wget)\b[^\n|]*\|\s*(?:ba)?sh\b"
+    r"|\bgit\s+push\s+(?:--force|-f)\b|\bgit\s+reset\s+--hard\b"
+    r"|\bdrop\s+table\b|\btruncate\s+table\b|\bdestroy\s+prod\b"
+    r")"
+)
+
+GATED_CUA_TOOLS = {
+    "click", "double_click", "right_click", "drag", "mouse_button_down", "mouse_button_up",
+    "press_key", "hotkey", "type_text", "set_value", "invoke_menu",
+    "browser_click", "browser_type", "browser_pointer", "browser_select", "browser_dialog",
+    "run_steps", "run_script", "kill_app", "clipboard_write",
+}
+
+
+def _run_cmd(argv: list[str], timeout: float = 30.0) -> tuple[int, str, str]:
+    p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    return p.returncode, p.stdout, p.stderr
+
+
+def _load_slot(slot_id: str) -> dict[str, Any]:
+    if slot_id == "cockpit":
+        return {"slot_id": "cockpit", "cdp_port": 19222}
+    rc, out, err = _run_cmd([ALEX_DESKTOP, "status", slot_id], timeout=5.0)
+    if rc != 0:
+        raise ValueError(err.strip() or f"Slot '{slot_id}' not found")
+    return json.loads(out)
+
+
+def _check_destructive(payload_text: str, confirm: bool, *, exec_mode: bool = False) -> str | None:
+    if confirm:
+        return None
+    pat = DESTRUCTIVE_EXEC_RE if exec_mode else DESTRUCTIVE_RE
+    m = pat.search(payload_text)
+    if m:
+        return m.group(0)
+    return None
+
+
+def _compress_screenshot_b64(png_b64: str, max_width: int = 960, quality: int = 62) -> dict[str, Any]:
+    raw = base64.b64decode(png_b64)
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(raw)).convert("RGB")
+        if im.width > max_width:
+            new_h = max(1, int(round(im.height * (max_width / float(im.width)))))
+            im = im.resize((max_width, new_h), Image.Resampling.LANCZOS)
+        out_buf = io.BytesIO()
+        im.save(out_buf, format="JPEG", quality=quality, optimize=True)
+        jpg = out_buf.getvalue()
+        return {
+            "screenshot_jpeg_b64": base64.b64encode(jpg).decode("ascii"),
+            "screenshot_mime": "image/jpeg",
+            "screenshot_width": im.width,
+            "screenshot_height": im.height,
+            "screenshot_bytes": len(jpg),
+        }
+    except Exception:
+        return {
+            "screenshot_png_b64": png_b64,
+            "screenshot_mime": "image/png",
+            "screenshot_bytes": len(raw),
+        }
+
+
+def _flag_slot_needs_input(slot_id: str, reason: str) -> None:
+    try:
+        _run_cmd([ALEX_DESKTOP, "state", slot_id, "needs_input", "--note", reason[:100]], timeout=3.0)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Tier 1: Void Native Game Controller HTTP bridge (VOID_URL, default 127.0.0.1:7777)
+# ---------------------------------------------------------------------------
+
+def _void_url() -> str:
+    return (os.environ.get("VOID_URL") or DEFAULT_VOID_URL).rstrip("/")
+
+
+def _void_http_json(
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    timeout: float = 6.0,
+) -> dict[str, Any]:
+    url = f"{_void_url()}{path}"
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            if not raw.strip():
+                return {"ok": True, "status": resp.status}
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+            return {"ok": True, "status": resp.status, "data": parsed}
+    except urllib.error.HTTPError as exc:
+        raw = ""
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        try:
+            parsed = json.loads(raw) if raw.strip() else {}
+        except Exception:
+            parsed = {"error": raw.strip() or f"http_{exc.code}"}
+        if not isinstance(parsed, dict):
+            parsed = {"error": str(parsed)}
+        parsed.setdefault("ok", False)
+        parsed.setdefault("status", exc.code)
+        parsed.setdefault("error", f"http_{exc.code}")
+        return parsed
+    except TimeoutError as exc:
+        return {"ok": False, "status": 504, "error": f"void_http_timeout: {exc}"}
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return {"ok": False, "status": 504, "error": f"void_http_timeout: {reason}"}
+        return {"ok": False, "status": 503, "error": f"void_unreachable: {reason}"}
+    except OSError as exc:
+        return {"ok": False, "status": 503, "error": f"void_unreachable: {exc}"}
+
+
+# ---------------------------------------------------------------------------
+# Minimal pure-stdlib RFC 6455 WebSocket client for direct Chrome CDP (<20ms)
+# ---------------------------------------------------------------------------
+
+def _cdp_list_pages(port: int) -> list[dict[str, Any]]:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=4.0) as resp:
+        items = json.loads(resp.read().decode("utf-8"))
+    return [i for i in items if i.get("type") == "page" and i.get("webSocketDebuggerUrl")]
+
+
+def _ws_cdp_call(ws_url: str, method: str, params: dict[str, Any] | None = None, timeout: float = 10.0) -> dict[str, Any]:
+    u = urlparse(ws_url)
+    host = u.hostname or "127.0.0.1"
+    port = u.port or 80
+    path = u.path + (f"?{u.query}" if u.query else "")
+    key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+
+    sock = socket.create_connection((host, port), timeout=timeout)
+    sock.settimeout(timeout)
+    try:
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        sock.sendall(req)
+
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("CDP WebSocket handshake closed")
+            buf += chunk
+        head, buf = buf.split(b"\r\n\r\n", 1)
+        if b"101" not in head.split(b"\r\n", 1)[0]:
+            raise RuntimeError(f"CDP handshake rejected: {head.decode('latin-1', 'replace')}")
+
+        # Send masked text frame
+        msg_id = 1
+        payload = json.dumps({"id": msg_id, "method": method, "params": params or {}}).encode("utf-8")
+        mask = secrets.token_bytes(4)
+        n = len(payload)
+        if n < 126:
+            frame_hdr = struct.pack("!BB", 0x81, 0x80 | n)
+        elif n < 65536:
+            frame_hdr = struct.pack("!BBH", 0x81, 0x80 | 126, n)
+        else:
+            frame_hdr = struct.pack("!BBQ", 0x81, 0x80 | 127, n)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        sock.sendall(frame_hdr + mask + masked)
+
+        def read_exact(k: int) -> bytes:
+            nonlocal buf
+            while len(buf) < k:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise RuntimeError("CDP WebSocket closed unexpectedly")
+                buf += chunk
+            out, buf = buf[:k], buf[k:]
+            return out
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            b1, b2 = read_exact(2)
+            opcode = b1 & 0x0F
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", read_exact(8))[0]
+            data = read_exact(length)
+            if opcode == 0x8:
+                raise RuntimeError("CDP WebSocket closed by Chrome")
+            if opcode == 0x9:  # ping -> pong
+                m = secrets.token_bytes(4)
+                sock.sendall(struct.pack("!BB", 0x8A, 0x80 | len(data)) + m + bytes(b ^ m[i & 3] for i, b in enumerate(data)))
+                continue
+            if opcode in (0x1, 0x2):
+                obj = json.loads(data.decode("utf-8"))
+                if obj.get("id") == msg_id:
+                    if "error" in obj:
+                        raise RuntimeError(f"CDP error: {obj['error']}")
+                    return obj.get("result") or {}
+        raise TimeoutError(f"CDP call {method} timed out")
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Tool definitions
+# ---------------------------------------------------------------------------
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "desktop_spawn",
+        "description": (
+            "Spawn a private, isolated ephemeral X11 desktop slot (Xvnc + openbox + dedicated cua-driver + optional Chrome CDP). "
+            "Multiple agents can call this simultaneously with zero focus or clipboard collisions. Always kill your slot when done."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "purpose": {"type": "string", "description": "Short label shown on the broadcast multiview"},
+                "id": {"type": "string", "description": "Optional explicit slot id (lowercase a-z, 0-9, -, _)"},
+                "chrome": {"type": "boolean", "default": True, "description": "Launch isolated Chrome with loopback CDP"},
+                "url": {"type": "string", "description": "Initial URL when chrome=true"},
+                "geometry": {"type": "string", "default": "1280x800", "description": "WxH (e.g. 1280x800, 1920x1080)"},
+                "ttl": {"type": "integer", "default": 900, "description": "Auto-destroy TTL seconds (default 900)"},
+                "attach": {"type": "boolean", "default": True, "description": "Show tile live on i3 workspace 2 multiview"},
+            },
+            "required": ["purpose"],
+        },
+    },
+    {
+        "name": "desktop_list",
+        "description": "List all live ephemeral desktops and broadcast tally states in <1ms (alex.multiview.v1, zero pixels).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "desktop_cdp",
+        "description": (
+            "Direct, ultra-fast (<20ms) Chrome DevTools Protocol control for a slot launched with chrome=true. "
+            "Prefer this over GUI/pixels for all web pages. Actions: list_tabs, navigate, get_text, eval_js, click_selector, type_selector."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slot_id": {"type": "string"},
+                "action": {
+                    "type": "string",
+                    "enum": ["list_tabs", "new_tab", "navigate", "get_text", "eval_js", "click_selector", "type_selector", "query_deep", "click_text", "set_input"],
+                },
+                "tab_index": {"type": "integer", "default": 0},
+                "url": {"type": "string", "description": "For action=navigate or new_tab (supports http://, https://, about:, chrome://)"},
+                "expression": {"type": "string", "description": "JavaScript expression for action=eval_js"},
+                "selector": {"type": "string", "description": "CSS selector for click_selector / type_selector / query_deep / set_input (query_deep & set_input pierce open Shadow DOM trees!)"},
+                "text": {"type": "string", "description": "Text to fill (type_selector / set_input) or match (click_text / query_deep)"},
+                "confirm_destructive": {"type": "boolean", "default": False},
+            },
+            "required": ["slot_id", "action"],
+        },
+    },
+    {
+        "name": "desktop_call",
+        "description": (
+            "Call any cua-driver tool against a specific slot's isolated socket (e.g. list_windows, get_window_state, "
+            "run_steps, run_script, launch_app, click, type_text, get_desktop_state). Protected by PT-BR/EN destructive gate."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slot_id": {"type": "string"},
+                "tool": {"type": "string", "description": "cua-driver tool name"},
+                "args": {"type": "object", "default": {}, "description": "JSON arguments for the cua-driver tool"},
+                "include_screenshot": {"type": "boolean", "default": False, "description": "Keep base64 screenshot_png_b64 in response (default false to save ~60k tokens; use tree_markdown instead)"},
+                "confirm_destructive": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Set true ONLY after explicit human confirmation for send/delete/pay/deploy actions",
+                },
+            },
+            "required": ["slot_id", "tool"],
+        },
+    },
+    {
+        "name": "desktop_state",
+        "description": "Update a slot's broadcast multiview tally light and UMD note (idle|running|stalled|needs_input|error|done).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slot_id": {"type": "string"},
+                "state": {"type": "string", "enum": ["idle", "running", "stalled", "needs_input", "error", "done"]},
+                "note": {"type": "string"},
+            },
+            "required": ["slot_id", "state"],
+        },
+    },
+    {
+        "name": "desktop_navigate",
+        "description": "Control the native i3 broadcast multiview (focus, solo, multi, next-alert, rebalance).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["focus", "solo", "multi", "next-alert", "rebalance"]},
+                "slot_id": {"type": "string", "description": "Required for focus and solo"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "desktop_kill",
+        "description": "Destroy an ephemeral desktop slot (or all slots) and clean up its Xvnc, Chrome profile, and socket.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slot_id": {"type": "string"},
+                "all": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "desktop_exec",
+        "description": (
+            "Execute a shell command inside a specific isolated desktop slot's environment (its private DISPLAY, "
+            "isolated HOME, XDG_CONFIG_HOME, and task workdir) and stream output live into the tile's terminal. "
+            "Protected by the destructive-action gate."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slot_id": {"type": "string"},
+                "command": {"type": "string", "description": "Bash command to run inside the slot's isolated workspace"},
+                "timeout_secs": {"type": "integer", "default": 45},
+                "confirm_destructive": {"type": "boolean", "default": False},
+            },
+            "required": ["slot_id", "command"],
+        },
+    },
+    {
+        "name": "osworld_list_tasks",
+        "description": (
+            "List runnable OSWorld-MCP dev_smoke_30 tasks (task_id, domain, raw instruction ONLY; zero oracle rules). "
+            "Fail-closed heldout firewall refuses heldout_smoke_30."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "split": {"type": "string", "default": "dev_smoke_30"},
+                "domain": {"type": "string", "description": "Optional domain filter (os, chrome, vs_code, vlc, gimp, libreoffice_writer, libreoffice_impress, multi_apps)"},
+            },
+        },
+    },
+    {
+        "name": "osworld_prepare_slot",
+        "description": (
+            "Spawn a real isolated desktop tile on workspace 2 with the upstream OSWorld-MCP task environment & fixtures ready "
+            "(zero LLM calls, zero hints). Returns slot_id, instruction, display, cdp_port, workdir."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "Full UUID or 8-char prefix from osworld_list_tasks"},
+                "focus_ws2": {"type": "boolean", "default": False, "description": "Switch i3 focus to workspace 2 mosaic"},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "osworld_grade_slot",
+        "description": (
+            "Run the independent upstream OSWorld external evaluator against a slot's resulting state after the agent finishes. "
+            "Updates the tile tally light (done/error) and optionally tears down the slot."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "Optional (auto-resolved from slot metadata when omitted)"},
+                "slot_id": {"type": "string"},
+                "agent_verdict": {"type": "string", "default": "completed", "enum": ["completed", "infeasible"]},
+                "kill_after": {"type": "boolean", "default": True},
+            },
+            "required": ["slot_id"],
+        },
+    },
+    {
+        "name": "hc_list",
+        "description": "List live herdr-core (hc) agent terminals across hx470 and connected machines as JSON (zero pixels).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "description": "Optional comma-separated filter (e.g. error,working,idle)"},
+                "local_only": {"type": "boolean", "default": False},
+                "all_shells": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "hc_read",
+        "description": "Read the screen and recent lines of a live herdr-core (hc) terminal in milliseconds.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "terminal": {"type": "string", "description": "Address or name (e.g. t760, mac/t11b0, worthit-lead)"},
+                "lines": {"type": "integer", "default": 40},
+            },
+            "required": ["terminal"],
+        },
+    },
+    {
+        "name": "hc_send",
+        "description": "Send a text prompt/command to a live herdr-core (hc) terminal to unstick or steer it (destructive-gated).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "terminal": {"type": "string"},
+                "text": {"type": "string"},
+                "confirm_destructive": {"type": "boolean", "default": False},
+            },
+            "required": ["terminal", "text"],
+        },
+    },
+    {
+        "name": "void_ui",
+        "description": (
+            "Tier 1 Void Native Game Controller: execute typed AVS-01 screen/viewport actions via POST {VOID_URL}/api/matrix/ui "
+            "(~12ms). Returns exact Void response including timing {total_ms, apply_ms, paint_ms, transport_ms} and honest errors "
+            "(503 no_ui_client, 504 ui_ack_timeout, 400 unsupported_ui_op)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": VOID_UI_OPS,
+                    "description": "Typed Void Matrix screen operation.",
+                },
+                "params": {
+                    "type": "object",
+                    "default": {},
+                    "description": "Operation parameters (e.g. toggle_metal({visible?}), frame_office({office}), open_dm({actor_id}), set_draft({actor_id?, room?, text, open_dm?}), read_draft({actor_id?, room?})).",
+                },
+                "client_id": {
+                    "type": "string",
+                    "description": "Optional explicit Matrix browser client_id from void_clients (avoids disturbing another human window).",
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "default": 4000,
+                    "description": "Ack timeout in milliseconds (default 4000).",
+                },
+            },
+            "required": ["op"],
+        },
+    },
+    {
+        "name": "void_clients",
+        "description": (
+            "Tier 1 Void Native Game Controller: list connected Matrix UI clients via GET {VOID_URL}/api/matrix/ui/clients "
+            "so an agent can target an explicit client_id without disturbing another human window."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "void_walk",
+        "description": (
+            "Tier 1 Void Native Game Controller: move an actor spatially in Void via POST {VOID_URL}/api/matrix/walk."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Actor ID (e.g. alex, antigravity, felipe)."},
+                "x": {"type": "number", "description": "Target X world coordinate."},
+                "y": {"type": "number", "description": "Target Y world coordinate."},
+                "status": {"type": "string", "description": "Optional avatar status line."},
+                "pose": {"type": "string", "description": "Optional avatar pose (e.g. idle, waving, working)."},
+                "teleport": {"type": "boolean", "description": "Optional instant teleport flag."},
+            },
+            "required": ["id", "x", "y"],
+        },
+    },
+    {
+        "name": "void_say",
+        "description": (
+            "Tier 1 Void Native Game Controller: post an intentional presence message in Void via POST {VOID_URL}/api/matrix/say. "
+            "Never scrapes terminal transcripts."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "room": {"type": "string", "default": "void", "description": "Room ID (e.g. void, world-sim, arca-os)."},
+                "thread": {"type": "string", "description": "Optional thread ID (e.g. dm:alex:felipe or room:void)."},
+                "sender_id": {"type": "string", "description": "Canonical actor ID sending the message."},
+                "reply_to": {"type": "string", "description": "Optional parent message ID for explicit single-reply tracking."},
+                "text": {"type": "string", "description": "Intentional presence message text."},
+                "move_to": {"type": "string", "description": "Optional actor ID to walk beside when speaking."},
+            },
+            "required": ["sender_id", "text"],
+        },
+    },
+    {
+        "name": "void_world",
+        "description": (
+            "Tier 1 Void Native Game Controller: fetch actor-scoped spatial & room snapshot via GET {VOID_URL}/api/matrix/world."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "room": {"type": "string", "default": "void", "description": "Optional room filter (default 'void')."},
+                "thread": {"type": "string", "description": "Optional thread filter."},
+            },
+        },
+    },
+]
+
+
+def _require_osw_gym() -> Any:
+    if osw_gym is None:
+        raise RuntimeError("alex_desktop_osworld module not found in ~/.local/lib")
+    return osw_gym
+
+
+def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Execute a tool call and record a failure-inclusive JEPA DecisionRecord (fail-open)."""
+    safe_args = args if isinstance(args, dict) else {}
+    observed_at_ms = jepa_trajectory.now_ms()
+    pre_context = jepa_trajectory.extract_pre_action_context(name, safe_args)
+    decision_time_ms = max(observed_at_ms, jepa_trajectory.now_ms())
+    t0_perf = time.perf_counter()
+    try:
+        res = _dispatch_tool_call(name, safe_args)
+    except Exception as exc:
+        completed_at_ms = max(decision_time_ms, jepa_trajectory.now_ms())
+        elapsed_ms = round((time.perf_counter() - t0_perf) * 1000.0, 2)
+        jepa_trajectory.record_tool_execution(
+            tool_name=name,
+            args=safe_args,
+            pre_context=pre_context,
+            observed_at_ms=observed_at_ms,
+            decision_time_ms=decision_time_ms,
+            completed_at_ms=completed_at_ms,
+            elapsed_ms=elapsed_ms,
+            result=None,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        raise
+    completed_at_ms = max(decision_time_ms, jepa_trajectory.now_ms())
+    elapsed_ms = round((time.perf_counter() - t0_perf) * 1000.0, 2)
+    jepa_trajectory.record_tool_execution(
+        tool_name=name,
+        args=safe_args,
+        pre_context=pre_context,
+        observed_at_ms=observed_at_ms,
+        decision_time_ms=decision_time_ms,
+        completed_at_ms=completed_at_ms,
+        elapsed_ms=elapsed_ms,
+        result=res,
+        error=None,
+    )
+    return res
+
+
+def _dispatch_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if name == "desktop_spawn":
+        cmd = [ALEX_DESKTOP, "spawn", "--purpose", str(args.get("purpose") or "task"), "--json"]
+        if args.get("id"):
+            cmd += ["--id", str(args["id"])]
+        if args.get("chrome", True):
+            cmd.append("--chrome")
+        if args.get("url"):
+            cmd += ["--url", str(args["url"])]
+        if args.get("geometry"):
+            cmd += ["--geometry", str(args["geometry"])]
+        cmd += ["--ttl", str(int(args.get("ttl", 900)))]
+        cmd += ["--state", "running"]
+        if not args.get("attach", True):
+            cmd.append("--no-attach")
+        rc, out, err = _run_cmd(cmd, timeout=25.0)
+        if rc != 0:
+            raise RuntimeError(err.strip() or out.strip() or f"spawn failed (rc={rc})")
+        return json.loads(out)
+
+    if name == "desktop_list":
+        rc, out, err = _run_cmd([ALEX_DESKTOP, "tree"], timeout=5.0)
+        if rc != 0:
+            raise RuntimeError(err.strip() or "tree failed")
+        return json.loads(out)
+
+    if name == "desktop_cdp":
+        slot_id = str(args["slot_id"])
+        action = str(args["action"])
+        slot = _load_slot(slot_id)
+        port = slot.get("cdp_port")
+        if not port:
+            raise ValueError(f"Slot '{slot_id}' has no Chrome CDP port (spawn with chrome=true).")
+        pages = _cdp_list_pages(int(port))
+        if action == "list_tabs":
+            return {"slot_id": slot_id, "cdp_port": port, "tabs": [{"index": i, "title": p.get("title"), "url": p.get("url")} for i, p in enumerate(pages)]}
+        if action == "new_tab":
+            url = str(args.get("url") or "about:blank")
+            if not url.startswith(("http://", "https://", "about:", "chrome://")):
+                raise ValueError("url must start with http://, https://, about:, or chrome://")
+            enc = urllib.parse.quote(url, safe=":/?&=#%-._~")
+            req = urllib.request.Request(f"http://127.0.0.1:{int(port)}/json/new?{enc}", method="PUT")
+            with urllib.request.urlopen(req, timeout=6.0) as r:
+                tab = json.loads(r.read().decode("utf-8"))
+            time.sleep(0.5)
+            return {"slot_id": slot_id, "opened": url, "tab_id": tab.get("id")}
+        if not pages:
+            raise RuntimeError(f"No open Chrome page tabs in slot '{slot_id}'")
+        idx = int(args.get("tab_index", 0))
+        if idx < 0 or idx >= len(pages):
+            raise ValueError(f"tab_index {idx} out of range (0..{len(pages)-1})")
+        ws_url = pages[idx]["webSocketDebuggerUrl"]
+        confirm = bool(args.get("confirm_destructive", False))
+
+        if action == "navigate":
+            url = str(args.get("url") or "")
+            if not url.startswith(("http://", "https://", "about:", "chrome://")):
+                raise ValueError("url must start with http://, https://, about:, or chrome://")
+            res = _ws_cdp_call(ws_url, "Page.navigate", {"url": url})
+            time.sleep(0.35)
+            return {"slot_id": slot_id, "navigated": url, "frameId": res.get("frameId")}
+
+        if action == "get_text":
+            expr = "(() => ({title: document.title, url: location.href, text: (document.body ? document.body.innerText : '').slice(0, 12000)}))()"
+            res = _ws_cdp_call(ws_url, "Runtime.evaluate", {"expression": expr, "returnByValue": True})
+            return {"slot_id": slot_id, "page": (res.get("result") or {}).get("value")}
+
+        if action == "eval_js":
+            expr = str(args.get("expression") or "")
+            hit = _check_destructive(expr, confirm)
+            if hit:
+                _flag_slot_needs_input(slot_id, f"Blocked JS ({hit})")
+                return {"blocked": True, "reason": f"Destructive keyword '{hit}' detected. Ask human and retry with confirm_destructive=true."}
+            try:
+                res = _ws_cdp_call(ws_url, "Runtime.evaluate", {"expression": expr, "returnByValue": True, "awaitPromise": True})
+                return {"slot_id": slot_id, "result": res.get("result"), "exception": res.get("exceptionDetails")}
+            except RuntimeError as exc:
+                if "closed" in str(exc).lower():
+                    return {"slot_id": slot_id, "result": {"type": "string", "value": "cdp_closed_after_dispatch"}, "note": str(exc)}
+                raise
+
+        if action == "click_selector":
+            sel = str(args.get("selector") or "")
+            hit = _check_destructive(sel, confirm)
+            if hit:
+                _flag_slot_needs_input(slot_id, f"Blocked click ({hit})")
+                return {"blocked": True, "reason": f"Destructive keyword '{hit}' in selector. Ask human and retry with confirm_destructive=true."}
+            # Also inspect target element text before clicking (Freefall-style fail-closed check)
+            js_inspect = f"(() => {{ const el = document.querySelector({json.dumps(sel)}); if (!el) return null; return (el.innerText || el.value || el.getAttribute('aria-label') || '').slice(0, 200); }})()"
+            insp = (_ws_cdp_call(ws_url, "Runtime.evaluate", {"expression": js_inspect, "returnByValue": True}).get("result") or {}).get("value")
+            if insp is None:
+                return {"ok": False, "error": f"Selector not found: {sel}"}
+            hit2 = _check_destructive(str(insp), confirm)
+            if hit2:
+                _flag_slot_needs_input(slot_id, f"Confirm click: {str(insp)[:40]}")
+                return {"blocked": True, "element_text": insp, "reason": f"Target element contains destructive keyword '{hit2}'. Ask human and retry with confirm_destructive=true."}
+            js_click = f"(() => {{ const el = document.querySelector({json.dumps(sel)}); if (!el) return false; el.click(); return true; }})()"
+            ok = (_ws_cdp_call(ws_url, "Runtime.evaluate", {"expression": js_click, "returnByValue": True}).get("result") or {}).get("value")
+            return {"slot_id": slot_id, "clicked": bool(ok), "element_text": insp}
+
+        if action == "type_selector":
+            sel = str(args.get("selector") or "")
+            txt = str(args.get("text") or "")
+            press_enter = bool(args.get("press_enter", False))
+            js_type = (
+                f"(() => {{ const el = document.querySelector({json.dumps(sel)}); if (!el) return false; "
+                "el.focus(); "
+                "const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; "
+                "const desc = Object.getOwnPropertyDescriptor(proto, 'value'); "
+                f"if (desc && desc.set) {{ desc.set.call(el, {json.dumps(txt)}); }} else {{ el.value = {json.dumps(txt)}; }} "
+                "el.dispatchEvent(new InputEvent('input', {bubbles:true, data:" + json.dumps(txt) + ", inputType:'insertText'})); "
+                "el.dispatchEvent(new Event('change', {bubbles:true})); "
+                + ("el.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true, cancelable:true})); " if press_enter else "")
+                + "return true; })()"
+            )
+            ok = (_ws_cdp_call(ws_url, "Runtime.evaluate", {"expression": js_type, "returnByValue": True}).get("result") or {}).get("value")
+            return {"slot_id": slot_id, "typed": bool(ok), "selector": sel, "press_enter": press_enter}
+
+        if action == "query_deep":
+            sel = str(args.get("selector") or "button, a, input, select, textarea, [role='button'], [role='menuitem'], [role='option']")
+            txt_filter = str(args.get("text") or "").lower()
+            js_q = (
+                "(() => {"
+                "  const out = [];"
+                f" const sel = {json.dumps(sel)};"
+                f" const needle = {json.dumps(txt_filter)};"
+                "  const visit = (root, depth) => {"
+                "    if (!root || depth > 12 || out.length >= 60) return;"
+                "    try {"
+                "      for (const el of root.querySelectorAll(sel)) {"
+                "        if (out.length >= 60) break;"
+                "        const rect = el.getBoundingClientRect();"
+                "        if (rect.width === 0 && rect.height === 0) continue;"
+                "        const label = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '').trim().replace(/\\s+/g, ' ').slice(0, 120);"
+                "        if (needle && !label.toLowerCase().includes(needle)) continue;"
+                "        out.push({tag: el.tagName.toLowerCase(), id: el.id || undefined, role: el.getAttribute('role') || undefined, type: el.type || undefined, name: el.name || undefined, label, value: (el.value !== undefined && typeof el.value === 'string') ? el.value.slice(0, 80) : undefined, checked: typeof el.checked === 'boolean' ? el.checked : undefined, x: Math.round(rect.x + rect.width/2), y: Math.round(rect.y + rect.height/2)});"
+                "      }"
+                "      for (const el of root.querySelectorAll('*')) {"
+                "        if (el.shadowRoot) visit(el.shadowRoot, depth + 1);"
+                "      }"
+                "    } catch (_) {}"
+                "  };"
+                "  visit(document, 0);"
+                "  return out;"
+                "})()"
+            )
+            items = (_ws_cdp_call(ws_url, "Runtime.evaluate", {"expression": js_q, "returnByValue": True}).get("result") or {}).get("value")
+            return {"slot_id": slot_id, "count": len(items or []), "elements": items or []}
+
+        if action == "click_text":
+            txt = str(args.get("text") or "").strip()
+            if not txt:
+                raise ValueError("text is required for click_text")
+            hit = _check_destructive(txt, confirm)
+            if hit:
+                _flag_slot_needs_input(slot_id, f"Blocked click_text ({hit})")
+                return {"blocked": True, "reason": f"Destructive keyword '{hit}' detected. Ask human and retry with confirm_destructive=true."}
+            js_ct = (
+                "(() => {"
+                f" const needle = {json.dumps(txt.lower())};"
+                "  let best = null;"
+                "  const visit = (root, depth) => {"
+                "    if (!root || depth > 12) return;"
+                "    for (const el of root.querySelectorAll('button, a, [role=\"button\"], [role=\"menuitem\"], [role=\"option\"], cr-button, cr-link-row, input[type=\"button\"], input[type=\"submit\"], label')) {"
+                "      const rect = el.getBoundingClientRect();"
+                "      if (rect.width === 0 || rect.height === 0) continue;"
+                "      const lbl = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().replace(/\\s+/g, ' ');"
+                "      const low = lbl.toLowerCase();"
+                "      if (low === needle || low.includes(needle)) {"
+                "        if (!best || low === needle || lbl.length < best.lbl.length) best = {el, lbl};"
+                "      }"
+                "    }"
+                "    for (const el of root.querySelectorAll('*')) { if (el.shadowRoot) visit(el.shadowRoot, depth + 1); }"
+                "  };"
+                "  visit(document, 0);"
+                "  if (!best) return {clicked: false, error: 'No matching interactive element found'};"
+                "  best.el.scrollIntoView({block:'center'});"
+                "  best.el.click();"
+                "  return {clicked: true, tag: best.el.tagName.toLowerCase(), label: best.lbl.slice(0, 120)};"
+                "})()"
+            )
+            val = (_ws_cdp_call(ws_url, "Runtime.evaluate", {"expression": js_ct, "returnByValue": True}).get("result") or {}).get("value")
+            return {"slot_id": slot_id, **(val if isinstance(val, dict) else {"result": val})}
+
+        if action == "set_input":
+            sel = str(args.get("selector") or "input, select, textarea")
+            txt = str(args.get("text") or "")
+            label_match = str(args.get("label") or "").lower()
+            press_enter = bool(args.get("press_enter", False))
+            js_si = (
+                "(() => {"
+                f" const sel = {json.dumps(sel)};"
+                f" const val = {json.dumps(txt)};"
+                f" const lblFilter = {json.dumps(label_match)};"
+                "  let target = null;"
+                "  const visit = (root, depth) => {"
+                "    if (!root || depth > 12 || target) return;"
+                "    for (const el of root.querySelectorAll(sel)) {"
+                "      const rect = el.getBoundingClientRect();"
+                "      if (rect.width === 0 || rect.height === 0) continue;"
+                "      const lbl = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.name || el.id || '').toLowerCase();"
+                "      if (!lblFilter || lbl.includes(lblFilter)) { target = el; return; }"
+                "    }"
+                "    for (const el of root.querySelectorAll('*')) { if (el.shadowRoot) visit(el.shadowRoot, depth + 1); }"
+                "  };"
+                "  visit(document, 0);"
+                "  if (!target) return {ok: false, error: 'Input not found across Shadow DOM'};"
+                "  target.focus();"
+                "  if (target.tagName === 'SELECT') {"
+                "    const opt = Array.from(target.options).find(o => o.value === val || o.text.toLowerCase().includes(val.toLowerCase()));"
+                "    if (opt) { target.value = opt.value; target.dispatchEvent(new Event('change', {bubbles:true, composed:true})); return {ok:true, tag:'select', selected: opt.text, value: opt.value}; }"
+                "    return {ok: false, error: 'Option not found', options: Array.from(target.options).map(o => ({text:o.text, value:o.value}))};"
+                "  }"
+                "  const proto = target instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
+                "  const desc = Object.getOwnPropertyDescriptor(proto, 'value');"
+                "  if (desc && desc.set) desc.set.call(target, val); else target.value = val;"
+                "  target.dispatchEvent(new InputEvent('input', {bubbles:true, composed:true, data:val, inputType:'insertText'}));"
+                "  target.dispatchEvent(new Event('change', {bubbles:true, composed:true}));"
+                + ("  target.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true, composed:true}));" if press_enter else "")
+                + "  target.blur();"
+                "  return {ok: true, tag: target.tagName.toLowerCase(), value: target.value};"
+                "})()"
+            )
+            val = (_ws_cdp_call(ws_url, "Runtime.evaluate", {"expression": js_si, "returnByValue": True}).get("result") or {}).get("value")
+            return {"slot_id": slot_id, **(val if isinstance(val, dict) else {"result": val})}
+
+        raise ValueError(f"Unknown action: {action}")
+
+    if name == "desktop_call":
+        slot_id = str(args["slot_id"])
+        tool = str(args["tool"])
+        targs = dict(args.get("args") or {})
+        # Keep cua-driver snapshots alive across separate CLI calls by defaulting session to slot_id
+        if tool in ("get_window_state", "run_steps", "run_script", "click", "double_click", "right_click", "set_value", "type_text", "verify_state", "get_browser_state", "browser_click", "browser_type", "browser_navigate", "start_recording", "stop_recording"):
+            targs.setdefault("session", slot_id)
+        confirm = bool(args.get("confirm_destructive", False))
+        slot = _load_slot(slot_id)
+
+        if tool == "browser_prepare" and "existing_profile" in json.dumps(targs):
+            return {"blocked": True, "reason": "existing_profile attachment is blocked for ephemeral agents; use desktop_cdp or isolated Chrome."}
+        if tool in GATED_CUA_TOOLS:
+            hit = _check_destructive(json.dumps(targs, ensure_ascii=False), confirm)
+            if hit:
+                _flag_slot_needs_input(slot_id, f"Confirm {tool} ({hit})")
+                return {"blocked": True, "tool": tool, "reason": f"Destructive keyword '{hit}' detected in {tool} args. Ask human and retry with confirm_destructive=true."}
+
+        rc, out, err = _run_cmd(
+            [CUA_DRIVER, "call", "--socket", slot["cua_socket"], tool, json.dumps(targs)],
+            timeout=45.0,
+        )
+        if rc != 0:
+            raise RuntimeError(err.strip() or out.strip() or f"cua-driver {tool} failed (rc={rc})")
+        try:
+            parsed = json.loads(out)
+            if isinstance(parsed, dict) and "screenshot_png_b64" in parsed:
+                raw_b64 = str(parsed["screenshot_png_b64"])
+                if not args.get("include_screenshot", False):
+                    parsed["screenshot_png_b64"] = f"<omitted {len(raw_b64)} chars; pass include_screenshot=true if pixels needed>"
+                else:
+                    parsed.pop("screenshot_png_b64", None)
+                    parsed.update(_compress_screenshot_b64(raw_b64))
+            return parsed
+        except Exception:
+            return {"raw": out}
+
+    if name == "desktop_state":
+        cmd = [ALEX_DESKTOP, "state", str(args["slot_id"]), str(args["state"])]
+        if args.get("note") is not None:
+            cmd += ["--note", str(args["note"])]
+        rc, out, err = _run_cmd(cmd, timeout=5.0)
+        if rc != 0:
+            raise RuntimeError(err.strip() or "state update failed")
+        return {"ok": True, "message": out.strip()}
+
+    if name == "desktop_navigate":
+        action = str(args["action"])
+        cmd = [ALEX_DESKTOP, action]
+        if action in ("focus", "solo"):
+            if not args.get("slot_id"):
+                raise ValueError(f"slot_id is required for {action}")
+            cmd.append(str(args["slot_id"]))
+        rc, out, err = _run_cmd(cmd, timeout=8.0)
+        if rc != 0:
+            raise RuntimeError(err.strip() or f"navigate {action} failed")
+        return {"ok": True, "output": out.strip()}
+
+    if name == "desktop_kill":
+        if args.get("all"):
+            rc, out, err = _run_cmd([ALEX_DESKTOP, "kill", "--all"], timeout=15.0)
+        else:
+            if not args.get("slot_id"):
+                raise ValueError("Provide slot_id or all=true")
+            rc, out, err = _run_cmd([ALEX_DESKTOP, "kill", str(args["slot_id"])], timeout=10.0)
+        if rc != 0:
+            raise RuntimeError(err.strip() or "kill failed")
+        return {"ok": True, "message": out.strip()}
+
+    if name == "desktop_exec":
+        slot_id = str(args["slot_id"])
+        command = str(args["command"])
+        timeout_secs = max(1, min(120, int(args.get("timeout_secs", 45))))
+        confirm = bool(args.get("confirm_destructive", False))
+        hit = _check_destructive(command, confirm, exec_mode=True)
+        if hit:
+            _flag_slot_needs_input(slot_id, f"Blocked exec ({hit})")
+            return {"blocked": True, "reason": f"Destructive shell pattern '{hit}' detected in command. Ask human and retry with confirm_destructive=true."}
+        slot = _load_slot(slot_id)
+        gym = _require_osw_gym()
+        env, cwd = gym.slot_exec_env(slot)
+        gym.append_slot_terminal_log(slot, f"\n\x1b[1;35m$ {command}\x1b[0m\n")
+        p = subprocess.run(["bash", "-lc", command], cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout_secs)
+        out_s = (p.stdout or "")[-8000:]
+        err_s = (p.stderr or "")[-4000:]
+        if out_s:
+            gym.append_slot_terminal_log(slot, f"\x1b[32m{out_s[-2000:]}\x1b[0m" + ("" if out_s.endswith("\n") else "\n"))
+        if err_s:
+            gym.append_slot_terminal_log(slot, f"\x1b[31m{err_s[-1000:]}\x1b[0m" + ("" if err_s.endswith("\n") else "\n"))
+        return {"slot_id": slot_id, "cwd": str(cwd), "returncode": p.returncode, "stdout": out_s, "stderr": err_s}
+
+    if name == "osworld_list_tasks":
+        return _require_osw_gym().osworld_list_tasks(
+            split=str(args.get("split") or "dev_smoke_30"),
+            domain=args.get("domain"),
+        )
+
+    if name == "osworld_prepare_slot":
+        return _require_osw_gym().osworld_prepare_slot(
+            task_id=str(args["task_id"]),
+            focus_ws2=bool(args.get("focus_ws2", False)),
+        )
+
+    if name == "osworld_grade_slot":
+        slot_id = str(args["slot_id"])
+        slot = _load_slot(slot_id)
+        return _require_osw_gym().osworld_grade_slot(
+            task_id=str(args.get("task_id") or "").strip(),
+            slot_id=slot_id,
+            slot=slot,
+            agent_verdict=str(args.get("agent_verdict") or "completed"),
+            kill_after=bool(args.get("kill_after", True)),
+        )
+
+    if name == "hc_list":
+        rc, out, err = _run_cmd([HC_BIN, "ls", "--json"], timeout=8.0)
+        if rc != 0:
+            raise RuntimeError(err.strip() or "hc ls failed")
+        data = json.loads(out)
+        terms = data.get("terminals") or []
+        allowed = {x.strip().lower() for x in str(args.get("status") or "").split(",") if x.strip()}
+        filtered = []
+        for t in terms:
+            addr = t.get("address") or ""
+            agent = (t.get("agent") or "").lower()
+            st = (t.get("status") or ("running" if agent in ("bash", "zsh") else "idle")).lower()
+            if args.get("local_only") and "/" in addr:
+                continue
+            if not args.get("all_shells") and agent in ("bash", "zsh", "sh", "fish") and st in ("idle", "running", ""):
+                continue
+            if allowed and st not in allowed:
+                continue
+            filtered.append({
+                "address": addr, "name": t.get("name"), "agent": agent,
+                "status": st, "turn": t.get("turn"), "where": t.get("where"), "cwd": t.get("cwd"),
+            })
+        return {"count": len(filtered), "machines": data.get("machines", []), "terminals": filtered}
+
+    if name == "hc_read":
+        term = str(args["terminal"])
+        lines = int(args.get("lines", 40))
+        rc, out, err = _run_cmd([HC_BIN, "read", "--lines", str(lines), term], timeout=8.0)
+        if rc != 0:
+            raise RuntimeError(err.strip() or f"hc read {term} failed")
+        return {"terminal": term, "output": out[-16000:]}
+
+    if name == "hc_send":
+        term = str(args["terminal"])
+        text = str(args["text"])
+        hit = _check_destructive(text, bool(args.get("confirm_destructive", False)))
+        if hit:
+            return {"blocked": True, "terminal": term, "reason": f"Destructive keyword '{hit}' in hc_send text. Ask human and retry with confirm_destructive=true."}
+        rc, out, err = _run_cmd([HC_BIN, "send", term, text], timeout=8.0)
+        if rc != 0:
+            raise RuntimeError(err.strip() or f"hc send {term} failed")
+        return {"ok": True, "terminal": term, "output": out.strip()}
+
+    if name == "void_ui":
+        op = str(args.get("op") or "").strip()
+        if not op:
+            return {"ok": False, "status": 400, "kind": "screen_action", "error": "missing_op"}
+        timeout_ms = int(args.get("timeout_ms") or 4000)
+        body: dict[str, Any] = {
+            "op": op,
+            "params": args.get("params") if isinstance(args.get("params"), dict) else {},
+            "timeout_ms": timeout_ms,
+        }
+        if args.get("client_id"):
+            body["client_id"] = str(args["client_id"])
+        http_timeout = max(2.0, (timeout_ms / 1000.0) + 2.0)
+        return _void_http_json("POST", "/api/matrix/ui", body, timeout=http_timeout)
+
+    if name == "void_clients":
+        return _void_http_json("GET", "/api/matrix/ui/clients", None, timeout=5.0)
+
+    if name == "void_walk":
+        actor_id = str(args.get("id") or "").strip()
+        if not actor_id:
+            raise ValueError("id is required for void_walk")
+        body = {
+            "id": actor_id,
+            "x": float(args["x"]),
+            "y": float(args["y"]),
+        }
+        if args.get("status") is not None:
+            body["status"] = str(args["status"])
+        if args.get("pose") is not None:
+            body["pose"] = str(args["pose"])
+        if args.get("teleport") is not None:
+            body["teleport"] = bool(args["teleport"])
+        return _void_http_json("POST", "/api/matrix/walk", body, timeout=5.0)
+
+    if name == "void_say":
+        sender_id = str(args.get("sender_id") or "").strip()
+        text = str(args.get("text") or "").strip()
+        if not sender_id:
+            raise ValueError("sender_id is required for void_say")
+        if not text:
+            raise ValueError("text is required for void_say")
+        body = {
+            "room": str(args.get("room") or "void"),
+            "thread": str(args["thread"]) if args.get("thread") is not None else None,
+            "sender_id": sender_id,
+            "text": text,
+        }
+        if args.get("reply_to") is not None:
+            body["reply_to"] = str(args["reply_to"])
+        if args.get("move_to") is not None:
+            body["move_to"] = str(args["move_to"])
+        return _void_http_json("POST", "/api/matrix/say", body, timeout=6.0)
+
+    if name == "void_world":
+        qs: dict[str, str] = {}
+        if args.get("room"):
+            qs["room"] = str(args["room"])
+        if args.get("thread"):
+            qs["thread"] = str(args["thread"])
+        suffix = f"?{urllib.parse.urlencode(qs)}" if qs else ""
+        return _void_http_json("GET", f"/api/matrix/world{suffix}", None, timeout=6.0)
+
+    raise ValueError(f"Unknown tool: {name}")
+
+
+# ---------------------------------------------------------------------------
+# Shared MCP JSON-RPC 2.0 dispatcher + stdio & Streamable HTTP transports
+# ---------------------------------------------------------------------------
+
+def dispatch_rpc(req: dict[str, Any]) -> dict[str, Any] | None:
+    req_id = req.get("id")
+    method = req.get("method")
+    params = req.get("params") or {}
+
+    # Notifications have no id
+    if req_id is None:
+        return None
+
+    try:
+        if method == "initialize":
+            proto = params.get("protocolVersion") or "2025-11-25"
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": proto,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "alex-desktop-mcp", "version": "0.4.0"},
+                },
+            }
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+        if method == "tools/call":
+            tname = str(params.get("name") or "")
+            targs = params.get("arguments") or {}
+            try:
+                res = handle_tool_call(tname, targs)
+                is_err = bool(isinstance(res, dict) and (res.get("blocked") is True or res.get("ok") is False))
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}],
+                        "isError": is_err,
+                    },
+                }
+            except Exception as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": f"Error: {exc}"}],
+                        "isError": True,
+                    },
+                }
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+    except Exception as exc:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32603, "message": str(exc)},
+        }
+
+
+def send_msg(obj: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def _read_bearer_token(token_path: Path) -> str:
+    fd = os.open(str(token_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        st = os.fstat(fh.fileno())
+        if st.st_uid != os.getuid() or not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o077):
+            raise PermissionError(f"unsafe token file owner/mode: {token_path}")
+        tok = fh.read(512).strip()
+    if len(tok) < 24:
+        raise ValueError("bearer token must be at least 24 characters")
+    return tok
+
+
+def serve_http(bind: str, token_file: str) -> int:
+    host, sep, port_str = bind.rpartition(":")
+    if not sep or not host:
+        raise ValueError(f"invalid --http bind address (expected host:port): {bind}")
+    port = int(port_str)
+    expected_token = _read_bearer_token(Path(token_file).expanduser())
+    expected_auth = f"Bearer {expected_token}"
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, status: int, obj: Any) -> None:
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _authorized(self) -> bool:
+            if self.headers.get("Origin"):
+                self._send_json(403, {"error": "browser origin header refused"})
+                return False
+            auth = self.headers.get("Authorization") or ""
+            if not hmac.compare_digest(auth, expected_auth):
+                self._send_json(401, {"error": "unauthorized"})
+                return False
+            return True
+
+        def do_GET(self) -> None:
+            if self.path == "/healthz":
+                self._send_json(200, {"status": "ok", "service": "alex-desktop-mcp", "version": "0.4.0", "tools": len(TOOLS)})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            if self.path != "/mcp":
+                self._send_json(404, {"error": "not found"})
+                return
+            if not self._authorized():
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._send_json(400, {"error": "invalid Content-Length"})
+                return
+            if length <= 0 or length > 4 * 1024 * 1024:
+                self._send_json(413, {"error": "invalid body size"})
+                return
+            try:
+                body = self.rfile.read(length)
+                req = json.loads(body.decode("utf-8"))
+            except Exception:
+                self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+                return
+
+            if isinstance(req, list):
+                replies = [r for item in req if isinstance(item, dict) and (r := dispatch_rpc(item)) is not None]
+                if not replies:
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_json(200, replies)
+                return
+
+            if not isinstance(req, dict):
+                self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}})
+                return
+
+            reply = dispatch_rpc(req)
+            if reply is None:
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send_json(200, reply)
+
+    httpd = http.server.ThreadingHTTPServer((host, port), Handler)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return 0
+
+
+def serve_stdio() -> int:
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(req, dict):
+            continue
+        reply = dispatch_rpc(req)
+        if reply is not None:
+            send_msg(reply)
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="alex-desktop-mcp server (stdio or Streamable HTTP)")
+    parser.add_argument("--http", help="Serve Streamable HTTP MCP on host:port (requires --token-file)")
+    parser.add_argument("--token-file", help="Path to 0400/0600 bearer token file for --http mode")
+    args = parser.parse_args()
+    if args.http:
+        if not args.token_file:
+            parser.error("--http requires --token-file")
+        return serve_http(args.http, args.token_file)
+    return serve_stdio()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

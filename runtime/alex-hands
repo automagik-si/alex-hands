@@ -1,0 +1,1377 @@
+#!/usr/bin/env python3
+"""alex-desktop: Ephemeral ("serverless") X11 desktop pool + Sentinela broadcast multiview.
+
+Designed for Sentinela/agents first, human glance second:
+  - Isolated Xvnc (:110..:189, loopback) + private D-Bus + borderless maximized openbox
+  - Dedicated cua-driver socket per slot (--no-overlay, 0ms glide/dwell)
+  - Optional isolated Chrome with CDP (127.0.0.1:9300+) + temp profile
+  - Broadcast tally states (idle|running|stalled|needs_input|error|done) rendered via
+    live i3 Pango title_format + urgent flag + atomic multiview.json + events.jsonl
+  - Machine-callable navigation: focus, solo, multi, next-alert, rebalance, tree, state
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+from xml.sax.saxutils import escape as xml_escape
+
+HOME = Path.home()
+STATE_DIR = Path(os.environ.get("ALEX_HOME", HOME / ".alex")) / "runtime" / "desktops"
+LOG_ROOT = STATE_DIR / "logs"
+MULTIVIEW_JSON = STATE_DIR / "multiview.json"
+EVENTS_JSONL = STATE_DIR / "events.jsonl"
+OPENBOX_RC = HOME / ".config" / "openbox" / "alex-rc.xml"
+
+_XDG_RUNTIME = os.environ.get("XDG_RUNTIME_DIR")
+if _XDG_RUNTIME and Path(_XDG_RUNTIME).is_dir():
+    SOCK_DIR = Path(_XDG_RUNTIME) / "alex-desktop"
+else:
+    SOCK_DIR = STATE_DIR / "socks"
+
+DISPLAY_MIN = 110
+DISPLAY_MAX = 189
+VNC_BASE = 5900
+CDP_BASE = 9300
+DEFAULT_GEOMETRY = "1280x800"
+DEFAULT_TTL = 3600
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
+GEOM_RE = re.compile(r"^\d{3,4}x\d{3,4}$")
+TITLE_ID_RE = re.compile(r"alex:([a-z0-9][a-z0-9._-]{0,47})\b")
+
+# Broadcast tally definitions: (badge, hex_color, urgent, alert_priority)
+TALLY: dict[str, tuple[str, str, bool, int]] = {
+    "error":       ("ERR",   "#ff3b5c", True,  100),
+    "needs_input": ("ASK",   "#c084fc", True,  90),
+    "stalled":     ("STALL", "#ffb020", True,  80),
+    "running":     ("RUN",   "#4f9cff", False, 20),
+    "done":        ("OK",    "#38d39f", False, 10),
+    "idle":        ("IDLE",  "#6b7485", False, 0),
+}
+
+
+def ensure_dirs() -> None:
+    STATE_DIR.parent.mkdir(parents=True, exist_ok=True)
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    LOG_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    SOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
+def pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def port_in_use(port: int, host: str = "127.0.0.1") -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.1)
+        return s.connect_ex((host, port)) == 0
+
+
+def slot_path(slot_id: str) -> Path:
+    return STATE_DIR / f"slot-{slot_id}.json"
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def emit_event(kind: str, slot_id: str, **fields: Any) -> None:
+    ensure_dirs()
+    ev = {"ts_ms": int(time.time() * 1000), "event": kind, "slot_id": slot_id, **fields}
+    try:
+        with open(EVENTS_JSONL, "a", encoding="utf-8") as f:
+            f.write(json.dumps(ev) + "\n")
+    except OSError:
+        pass
+
+
+def _cleanup_files(data: dict[str, Any]) -> None:
+    for key in ("cua_socket", "cua_pid_file"):
+        val = data.get(key)
+        if val:
+            Path(val).unlink(missing_ok=True)
+            if key == "cua_socket":
+                Path(f"{val}.lock").unlink(missing_ok=True)
+    prof = data.get("profile_dir")
+    if prof and prof.startswith("/tmp/alex-desktop-"):
+        shutil.rmtree(prof, ignore_errors=True)
+    disp_num = data.get("display_num")
+    if isinstance(disp_num, int):
+        for sock in (Path(f"/tmp/.X11-unix/X{disp_num}"), Path(f"/tmp/.X{disp_num}-lock")):
+            try:
+                if sock.exists() and sock.stat().st_uid == os.getuid():
+                    sock.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def load_slots(prune: bool = True) -> list[dict[str, Any]]:
+    ensure_dirs()
+    slots: list[dict[str, Any]] = []
+    for p in sorted(STATE_DIR.glob("slot-*.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            if prune:
+                p.unlink(missing_ok=True)
+            continue
+        if prune and not pid_alive(data.get("supervisor_pid")):
+            _cleanup_files(data)
+            p.unlink(missing_ok=True)
+            continue
+        slots.append(data)
+    slots.sort(key=lambda s: (s.get("started_at", 0), s.get("id", "")))
+    return slots
+
+
+def load_slot(slot_id: str, prune: bool = True) -> dict[str, Any] | None:
+    p = slot_path(slot_id)
+    if not p.exists():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        if prune:
+            p.unlink(missing_ok=True)
+        return None
+    if prune and not pid_alive(data.get("supervisor_pid")):
+        _cleanup_files(data)
+        p.unlink(missing_ok=True)
+        return None
+    return data
+
+
+def _host_display() -> str | None:
+    d = os.environ.get("ALEX_HOST_DISPLAY") or os.environ.get("DISPLAY")
+    if d and not re.match(r"^:(1[1-8]\d)$", d):
+        return d
+    if Path("/tmp/.X11-unix/X0").exists():
+        return ":0"
+    return None
+
+
+def _i3_env() -> dict[str, str] | None:
+    disp = _host_display()
+    if not disp or not shutil.which("i3-msg"):
+        return None
+    env = dict(os.environ)
+    env["DISPLAY"] = disp
+    if "I3SOCK" not in env:
+        try:
+            out = subprocess.check_output(["i3", "--get-socketpath"], env=env, stderr=subprocess.DEVNULL, text=True).strip()
+            if out and Path(out).exists():
+                env["I3SOCK"] = out
+        except Exception:
+            pass
+    return env
+
+
+def _i3_tree() -> dict[str, Any] | None:
+    env = _i3_env()
+    if not env:
+        return None
+    try:
+        return json.loads(subprocess.check_output(["i3-msg", "-t", "get_tree"], env=env, stderr=subprocess.DEVNULL, text=True))
+    except Exception:
+        return None
+
+
+def _i3_run(cmd: str) -> bool:
+    env = _i3_env()
+    if not env:
+        return False
+    res = subprocess.run(["i3-msg", cmd], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return res.returncode == 0
+
+
+def _i3_slot_windows(tree: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Map slot_id -> i3 container info (con_id, rect, focused, fullscreen_mode)."""
+    found: dict[str, dict[str, Any]] = {}
+    if not tree:
+        return found
+
+    def walk(node: dict[str, Any]) -> None:
+        if node.get("window") is not None:
+            name = node.get("name") or ""
+            marks = node.get("marks") or []
+            sid = None
+            for mk in marks:
+                if mk.startswith("alex:"):
+                    sid = mk[5:]
+                    break
+            if not sid:
+                m = TITLE_ID_RE.search(name)
+                if m:
+                    sid = m.group(1)
+            if sid:
+                found[sid] = {
+                    "con_id": node.get("id"),
+                    "rect": node.get("rect"),
+                    "focused": bool(node.get("focused")),
+                    "fullscreen": bool(node.get("fullscreen_mode")),
+                    "urgent": bool(node.get("urgent")),
+                }
+        for c in node.get("nodes", []) + node.get("floating_nodes", []):
+            walk(c)
+
+    walk(tree)
+    return found
+
+
+def sync_multiview_state(include_i3: bool = True) -> dict[str, Any]:
+    """Write atomic multiview.json snapshot for Sentinela (<1ms read, zero pixels)."""
+    ensure_dirs()
+    slots = load_slots(prune=True)
+    win_map = _i3_slot_windows(_i3_tree()) if include_i3 else {}
+    now = time.time()
+    counts = {k: 0 for k in TALLY}
+    enriched = []
+    for idx, s in enumerate(slots, start=1):
+        st = s.get("state", "idle")
+        if st not in TALLY:
+            st = "idle"
+        counts[st] += 1
+        badge, color, urgent, prio = TALLY[st]
+        exp = s.get("expires_at")
+        w = win_map.get(s["id"])
+        enriched.append({
+            "index": idx,
+            "id": s["id"],
+            "display": s["display"],
+            "purpose": s.get("purpose", ""),
+            "state": st,
+            "badge": badge,
+            "color": color,
+            "urgent": urgent,
+            "priority": prio,
+            "note": s.get("note", ""),
+            "cua_socket": s["cua_socket"],
+            "cdp_port": s.get("cdp_port"),
+            "vnc_port": s.get("vnc_port"),
+            "geometry": s.get("geometry"),
+            "ttl_remaining_secs": max(0, int(exp - now)) if exp else None,
+            "attached": w is not None,
+            "focused": bool(w["focused"]) if w else False,
+            "fullscreen": bool(w["fullscreen"]) if w else False,
+            "rect": w["rect"] if w else None,
+        })
+    snapshot = {
+        "schema": "alex.multiview.v1",
+        "ts_ms": int(now * 1000),
+        "count": len(enriched),
+        "alerts": counts["error"] + counts["needs_input"] + counts["stalled"],
+        "counts": counts,
+        "slots": enriched,
+    }
+    _write_json_atomic(MULTIVIEW_JSON, snapshot)
+    return snapshot
+
+
+def _apply_i3_tally(slot: dict[str, Any]) -> None:
+    """Update i3 tile mark, Pango UMD title_format, and urgent flag without reopening viewer."""
+    sid = slot["id"]
+    st = slot.get("state", "idle")
+    badge, color, urgent, _ = TALLY.get(st, TALLY["idle"])
+    purpose = xml_escape(slot.get("purpose") or "")
+    note = xml_escape(slot.get("note") or "")
+    tail = f" · {note}" if note else (f" · {purpose}" if purpose else "")
+    fmt = f"<span foreground='{color}'><b>● {badge}</b></span>  <b>{xml_escape(sid)}</b> {xml_escape(slot['display'])}{tail}"
+    # Escape double quotes for i3-msg criteria/command
+    fmt_q = fmt.replace('"', '\\"')
+    urg_cmd = "urgent enable" if urgent else "urgent disable"
+    tree = _i3_tree()
+    win = _i3_slot_windows(tree).get(sid)
+    if win and win.get("con_id"):
+        cid = win["con_id"]
+        _i3_run(f'[con_id={cid}] mark --add "alex:{sid}"; [con_id={cid}] title_format "{fmt_q}"; [con_id={cid}] {urg_cmd}')
+
+
+def allocate_display(want_chrome: bool) -> tuple[int, int, int | None]:
+    live = load_slots(prune=True)
+    used_displays = {s.get("display_num") for s in live}
+    used_cdp = {s.get("cdp_port") for s in live}
+    for n in range(DISPLAY_MIN, DISPLAY_MAX + 1):
+        if n in used_displays:
+            continue
+        if Path(f"/tmp/.X11-unix/X{n}").exists() or Path(f"/tmp/.X{n}-lock").exists():
+            continue
+        vnc_port = VNC_BASE + n
+        if port_in_use(vnc_port):
+            continue
+        cdp_port = CDP_BASE + (n - DISPLAY_MIN) if want_chrome else None
+        if cdp_port and (cdp_port in used_cdp or port_in_use(cdp_port)):
+            continue
+        return n, vnc_port, cdp_port
+    raise RuntimeError(f"No free display slots available in :{DISPLAY_MIN}..:{DISPLAY_MAX}")
+
+
+def make_slot_id(raw: str | None) -> str:
+    if raw:
+        cleaned = raw.strip().lower()
+        if not ID_RE.match(cleaned):
+            raise ValueError(f"Invalid id '{raw}'. Use lowercase a-z, 0-9, '.', '_', '-' (max 48).")
+        if load_slot(cleaned, prune=True) is not None:
+            raise ValueError(f"Desktop slot '{cleaned}' already exists.")
+        return cleaned
+    for _ in range(32):
+        cand = f"d-{secrets.token_hex(2)}"
+        if load_slot(cand, prune=False) is None:
+            return cand
+    raise RuntimeError("Failed to generate unique slot id")
+
+
+def wait_for_path(path: Path, timeout: float = 8.0, check_pid: int | None = None) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return True
+        if check_pid is not None and not pid_alive(check_pid):
+            return False
+        time.sleep(0.06)
+    return path.exists()
+
+
+def wait_for_port(port: int, timeout: float = 8.0, check_pid: int | None = None) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if port_in_use(port):
+            return True
+        if check_pid is not None and not pid_alive(check_pid):
+            return False
+        time.sleep(0.08)
+    return port_in_use(port)
+
+
+def sanitize_env(display: str, dbus_addr: str | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    for k in (
+        "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DBUS_SESSION_BUS_ADDRESS", "DBUS_SESSION_BUS_PID",
+        "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "GNOME_DESKTOP_SESSION_ID",
+        "SESSION_MANAGER", "XAUTHORITY", "I3SOCK", "SWAYSOCK",
+    ):
+        env.pop(k, None)
+    env["DISPLAY"] = display
+    env["XDG_SESSION_TYPE"] = "x11"
+    env["NO_AT_BRIDGE"] = "0"
+    env["ACCESSIBILITY_ENABLED"] = "1"
+    env["GTK_MODULES"] = "gail:atk-bridge"
+    if dbus_addr:
+        env["DBUS_SESSION_BUS_ADDRESS"] = dbus_addr
+    return env
+
+
+def supervise(spec_path: str) -> int:
+    spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+    slot_id: str = spec["id"]
+    purpose: str = spec.get("purpose") or ""
+    display: str = spec["display"]
+    disp_num: int = spec["display_num"]
+    geometry: str = spec["geometry"]
+    vnc_port: int = int(spec["vnc_port"])
+    cdp_port: int | None = spec["cdp_port"]
+    fixed_size: bool = bool(spec.get("fixed_size", False))
+    cua_socket = Path(spec["cua_socket"])
+    cua_pid_file = Path(spec["cua_pid_file"])
+    profile_dir = Path(spec["profile_dir"])
+    log_dir = Path(spec["log_dir"])
+    ttl_secs: int = int(spec.get("ttl_secs") or 0)
+    chrome_url: str | None = spec.get("url")
+    launch_cmd: str | None = spec.get("cmd")
+    die_with_cmd: bool = bool(spec.get("die_with_cmd", False))
+
+    profile_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    stop_flag = False
+    procs: list[subprocess.Popen[Any]] = []
+    open_files: list[Any] = []
+
+    def handle_sig(_signum: int, _frame: Any) -> None:
+        nonlocal stop_flag
+        stop_flag = True
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    def open_log(name: str):
+        f = open(log_dir / f"{name}.log", "ab", buffering=0)
+        open_files.append(f)
+        return f
+
+    try:
+        base_env = sanitize_env(display)
+        title = f"alex:{slot_id} [{purpose}]" if purpose else f"alex:{slot_id}"
+        xvnc = shutil.which("Xvnc")
+        if not xvnc:
+            raise RuntimeError("Xvnc not found. Install tigervnc-standalone-server.")
+        x_cmd = [
+            xvnc, display, "-desktop", title, "-geometry", geometry, "-depth", "24",
+            "-rfbport", str(vnc_port), "-localhost", "yes", "-SecurityTypes", "None",
+            "-AlwaysShared", f"-AcceptSetDesktopSize={'0' if fixed_size else '1'}",
+            "-nolisten", "tcp", "-dpi", "96",
+        ]
+        x_proc = subprocess.Popen(x_cmd, env=base_env, stdout=open_log("xvnc"), stderr=subprocess.STDOUT)
+        procs.append(x_proc)
+        if not wait_for_path(Path(f"/tmp/.X11-unix/X{disp_num}"), timeout=6.0, check_pid=x_proc.pid):
+            raise RuntimeError(f"Xvnc failed to create {display}")
+
+        dbus_addr: str | None = None
+        dbus_bin = shutil.which("dbus-daemon")
+        if dbus_bin:
+            dbus_proc = subprocess.Popen(
+                [dbus_bin, "--session", "--nofork", "--nopidfile", "--print-address=1"],
+                env=base_env, stdout=subprocess.PIPE, stderr=open_log("dbus"), text=True,
+            )
+            procs.append(dbus_proc)
+            if dbus_proc.stdout is not None:
+                line = dbus_proc.stdout.readline().strip()
+                if line.startswith("unix:"):
+                    dbus_addr = line
+
+        env = sanitize_env(display, dbus_addr)
+
+        openbox = shutil.which("openbox")
+        if openbox:
+            ob_cmd = [openbox, "--config-file", str(OPENBOX_RC)] if OPENBOX_RC.is_file() else [openbox]
+            procs.append(subprocess.Popen(ob_cmd, env=env, stdout=open_log("openbox"), stderr=subprocess.STDOUT))
+
+        cua_bin = shutil.which("cua-driver")
+        if not cua_bin:
+            raise RuntimeError("cua-driver not found in PATH")
+        cua_socket.unlink(missing_ok=True)
+        Path(f"{cua_socket}.lock").unlink(missing_ok=True)
+        cua_pid_file.unlink(missing_ok=True)
+        cua_proc = subprocess.Popen(
+            [
+                cua_bin, "serve", "--socket", str(cua_socket), "--pid-file", str(cua_pid_file),
+                "--permission-mode", "standard", "--no-overlay",
+                "--cursor-reduced-motion", "on", "--glide-ms", "0", "--dwell-ms", "0",
+            ],
+            env=env, stdout=open_log("cua-driver"), stderr=subprocess.STDOUT,
+        )
+        procs.append(cua_proc)
+        if not wait_for_path(cua_socket, timeout=8.0, check_pid=cua_proc.pid):
+            raise RuntimeError("cua-driver failed to bind socket")
+
+        if cdp_port is not None:
+            chrome_bin = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+            if not chrome_bin:
+                raise RuntimeError("Chrome/Chromium not found in PATH")
+            chrome_args = [
+                chrome_bin, "--no-first-run", "--no-default-browser-check",
+                "--password-store=basic", "--use-mock-keychain", "--no-proxy-server",
+                "--disable-gpu", "--disable-dev-shm-usage", "--disable-background-networking",
+                "--disable-sync", "--metrics-recording-only", "--disable-component-update",
+                "--disable-extensions", "--disable-features=MediaRouter,Translate,OptimizationHints",
+                "--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={cdp_port}",
+                f"--user-data-dir={profile_dir / 'chrome'}", chrome_url or "about:blank",
+            ]
+            ch_proc = subprocess.Popen(chrome_args, env=env, stdout=open_log("chrome"), stderr=subprocess.STDOUT)
+            procs.append(ch_proc)
+            wait_for_port(cdp_port, timeout=8.0, check_pid=ch_proc.pid)
+
+        cmd_proc: subprocess.Popen[Any] | None = None
+        if launch_cmd:
+            cmd_env = dict(env)
+            cmd_env["ALEX_DESKTOP_ID"] = slot_id
+            cmd_env["ALEX_DESKTOP_CUA_SOCKET"] = str(cua_socket)
+            if cdp_port is not None:
+                cmd_env["ALEX_DESKTOP_CDP_PORT"] = str(cdp_port)
+            cmd_proc = subprocess.Popen(launch_cmd, shell=True, env=cmd_env, stdout=open_log("cmd"), stderr=subprocess.STDOUT)
+            procs.append(cmd_proc)
+
+        now = time.time()
+        init_state = spec.get("state") or ("running" if launch_cmd else "idle")
+        meta = {
+            "id": slot_id, "purpose": purpose, "title": title, "state": init_state, "note": "",
+            "display_num": disp_num, "display": display, "geometry": geometry,
+            "fixed_size": fixed_size, "vnc_port": vnc_port, "cdp_port": cdp_port,
+            "cua_socket": str(cua_socket), "cua_pid_file": str(cua_pid_file),
+            "profile_dir": str(profile_dir), "log_dir": str(log_dir),
+            "supervisor_pid": os.getpid(), "pgid": os.getpgid(0),
+            "x_pid": x_proc.pid, "cua_pid": cua_proc.pid,
+            "started_at": now, "updated_at": now, "ttl_secs": ttl_secs,
+            "expires_at": (now + ttl_secs) if ttl_secs > 0 else None, "ready": True,
+        }
+        _write_json_atomic(slot_path(slot_id), meta)
+        emit_event("spawned", slot_id, display=display, purpose=purpose, state=init_state, cdp_port=cdp_port)
+
+        while not stop_flag:
+            if x_proc.poll() is not None:
+                break
+            if cmd_proc is not None and die_with_cmd and cmd_proc.poll() is not None:
+                break
+            if meta["expires_at"] is not None and time.time() >= meta["expires_at"]:
+                break
+            time.sleep(0.2)
+        return 0
+    except Exception as exc:
+        (log_dir / "supervisor-error.log").write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
+        return 1
+    finally:
+        for p in reversed(procs):
+            try:
+                if p.poll() is None:
+                    p.terminate()
+            except OSError:
+                pass
+        deadline = time.monotonic() + 2.5
+        for p in reversed(procs):
+            rem = max(0.0, deadline - time.monotonic())
+            try:
+                p.wait(timeout=rem)
+            except subprocess.TimeoutExpired:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+            except OSError:
+                pass
+        for f in open_files:
+            try:
+                f.close()
+            except OSError:
+                pass
+        slot_path(slot_id).unlink(missing_ok=True)
+        Path(spec_path).unlink(missing_ok=True)
+        _cleanup_files(spec)
+        emit_event("destroyed", slot_id)
+        try:
+            sync_multiview_state(include_i3=False)
+        except Exception:
+            pass
+
+
+ARCA_ALEX_URL = os.environ.get("ALEX_ARCA_URL", "http://alex-hands.localhost:18088/")
+ARCA_ALEX_PROFILE = HOME / ".local/share/automagik/alex-hands-cockpit-chrome"
+
+
+def _arca_alex_host() -> str:
+    from urllib.parse import urlparse
+    return urlparse(ARCA_ALEX_URL).hostname or "alex-hands.localhost"
+
+
+def _is_chat_strip(node: dict[str, Any]) -> bool:
+    marks = node.get("marks") or []
+    cls = (node.get("window_properties") or {}).get("class") or ""
+    inst = (node.get("window_properties") or {}).get("instance") or ""
+    return (
+        "chat-strip" in marks
+        or "teacher-term" in marks
+        or "alex-pane" in marks
+        or cls in ("alex-hands-chat", "teacher-term")
+        or "alex.localhost" in inst
+        or "alex-hands.localhost" in inst
+    )
+
+
+def _is_stage_placeholder(node: dict[str, Any]) -> bool:
+    marks = node.get("marks") or []
+    cls = (node.get("window_properties") or {}).get("class") or ""
+    return "mosaic-stage" in marks or cls == "alex-hands-stage"
+
+
+def _i3_find_ws(tree: dict[str, Any], ws_num: int | None = None) -> dict[str, Any] | None:
+    def has_focus(node: dict[str, Any]) -> bool:
+        return bool(node.get("focused")) or any(has_focus(c) for c in node.get("nodes", []) + node.get("floating_nodes", []))
+
+    def walk(node: dict[str, Any]) -> dict[str, Any] | None:
+        if node.get("type") == "workspace":
+            if ws_num is not None and node.get("num") == ws_num:
+                return node
+            if ws_num is None and has_focus(node):
+                return node
+        for c in node.get("nodes", []) + node.get("floating_nodes", []):
+            res = walk(c)
+            if res:
+                return res
+        return None
+
+    return walk(tree)
+
+
+def _i3_collect_leaves(node: dict[str, Any], out: list[dict[str, Any]]) -> None:
+    if node.get("window") is not None:
+        out.append(node)
+    for c in node.get("nodes", []):
+        _i3_collect_leaves(c, out)
+
+
+def _i3_pin_chat_strip_15pct() -> None:
+    """Keep the right chat strip pinned at exactly 15% width if present on ws 2."""
+    tree = _i3_tree()
+    if not tree:
+        return
+    ws = _i3_find_ws(tree, ws_num=2)
+    if not ws:
+        return
+    leaves: list[dict[str, Any]] = []
+    _i3_collect_leaves(ws, leaves)
+    chat = next((n for n in leaves if _is_chat_strip(n)), None)
+    if chat and len(leaves) >= 2:
+        if chat.get("rect", {}).get("x", 0) < 1200:
+            _i3_run(f"[con_id={chat['id']}] move right; [con_id={chat['id']}] move right")
+        _i3_run(f"[con_id={chat['id']}] resize set width 15 ppt")
+
+
+def _i3_prepare_split(ws_num: int | None = None) -> tuple[int, str] | None:
+    tree = _i3_tree()
+    if not tree:
+        return None
+
+    def has_focus(node: dict[str, Any]) -> bool:
+        return bool(node.get("focused")) or any(has_focus(c) for c in node.get("nodes", []) + node.get("floating_nodes", []))
+
+    ws = _i3_find_ws(tree, ws_num=ws_num)
+    if not ws:
+        return None
+    leaves: list[dict[str, Any]] = []
+    _i3_collect_leaves(ws, leaves)
+    # Never split the pinned 15% right chat strip!
+    mosaic_leaves = [n for n in leaves if not _is_chat_strip(n)]
+    if not mosaic_leaves:
+        # Only chat-strip exists on ws 2: split it left so the new tile takes the 85% left side
+        chat = next((n for n in leaves if _is_chat_strip(n)), None)
+        if chat:
+            _i3_run(f"[con_id={chat['id']}] split h")
+        return None
+    largest = max(mosaic_leaves, key=lambda n: n.get("rect", {}).get("width", 0) * n.get("rect", {}).get("height", 0))
+    rect = largest.get("rect", {})
+    w, h = rect.get("width", 0), rect.get("height", 0)
+    if w <= 0 or h <= 0:
+        return None
+    # Favor horizontal splits slightly so 16:9 screens tile into balanced 2D grids (4x4, 4x6)
+    direction = "h" if w >= h * 1.1 else "v"
+    if ws_num is not None and not has_focus(ws):
+        _i3_run(f"[con_id={largest['id']}] split {direction}")
+    else:
+        _i3_run(f"[con_id={largest['id']}] focus; split {direction}")
+    return (int(largest["id"]), direction)
+
+
+def attach_slot(slot_id: str, view_only: bool = False, share_clipboard: bool = False) -> bool:
+    data = load_slot(slot_id, prune=True)
+    if not data:
+        print(f"Slot '{slot_id}' not found.", file=sys.stderr)
+        return False
+    viewer = shutil.which("xtigervncviewer")
+    disp = _host_display()
+    if not viewer or not disp:
+        return False
+    ensure_dirs()
+    with open(SOCK_DIR / "attach.lock", "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        split_target = _i3_prepare_split(ws_num=3)
+        env = dict(os.environ)
+        env["DISPLAY"] = disp
+        cb = "1" if share_clipboard else "0"
+        remote_resize = "0" if data.get("fixed_size") else "1"
+        cmd = [
+            viewer, "-Shared=1", f"-ViewOnly={'1' if view_only else '0'}",
+            f"-RemoteResize={remote_resize}", "-SecurityTypes=None",
+            "-MenuKey=", "-AlertOnFatalError=0", "-ReconnectOnError=0",
+            f"-AcceptClipboard={cb}", f"-SendClipboard={cb}",
+            f"-SendPrimary={cb}", f"-SetPrimary={cb}",
+            f"127.0.0.1::{data['vnc_port']}",
+        ]
+        subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        # Wait briefly for i3 to map the window, then move into the chosen largest-tile split & apply UMD tally
+        if _i3_env():
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                wins = _i3_slot_windows(_i3_tree())
+                if slot_id in wins:
+                    new_con_id = wins[slot_id].get("con_id")
+                    if split_target and new_con_id and new_con_id != split_target[0]:
+                        tgt_id, direction = split_target
+                        _i3_run(
+                            f'[con_id={tgt_id}] mark --add "_alex_split_tgt"; '
+                            f'[con_id={tgt_id}] split {direction}; '
+                            f'[con_id={new_con_id}] move window to mark "_alex_split_tgt"; '
+                            f'[con_id={tgt_id}] unmark "_alex_split_tgt"'
+                        )
+                    _apply_i3_tally(data)
+                    # If stage placeholder is sitting on ws 2 alongside real tiles, retire it cleanly
+                    _i3_run('[con_mark="mosaic-stage"] kill')
+                    _i3_pin_chat_strip_15pct()
+                    break
+                time.sleep(0.06)
+    sync_multiview_state(include_i3=True)
+    return True
+
+
+def _check_arca_alex_live() -> dict[str, Any]:
+    """Wake/verify the real Arca Firecracker Alex Hands instance."""
+    import urllib.request
+    from urllib.parse import urlparse
+    u = urlparse(ARCA_ALEX_URL)
+    port = u.port or 18088
+    host = u.hostname or "alex-hands.localhost"
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/_alex/healthz", headers={"Host": host})
+    with urllib.request.urlopen(req, timeout=12.0) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def open_cockpit(ws_num: int = 2, focus_ws: bool = True) -> int:
+    """Build or focus the 85% Left Mosaic + 15% Right Real Arca Firecracker Alex app strip."""
+    alacritty = shutil.which("alacritty")
+    chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+    disp = _host_display()
+    if not alacritty or not chrome or not disp:
+        print("Requires alacritty, google-chrome, and X11 display.", file=sys.stderr)
+        return 1
+    try:
+        hz = _check_arca_alex_live()
+    except Exception as exc:
+        print(f"Arca Firecracker Alex not reachable at {ARCA_ALEX_URL}: {exc}", file=sys.stderr)
+        return 1
+
+    env = dict(os.environ)
+    env["DISPLAY"] = disp
+    env.pop("WAYLAND_DISPLAY", None)
+    env.pop("WAYLAND_SOCKET", None)
+    env["WINIT_UNIX_BACKEND"] = "x11"
+
+    if focus_ws:
+        _i3_run(f"workspace number {ws_num}")
+        time.sleep(0.1)
+
+    tree = _i3_tree()
+    ws = _i3_find_ws(tree, ws_num=ws_num) if tree else None
+    leaves: list[dict[str, Any]] = []
+    if ws:
+        _i3_collect_leaves(ws, leaves)
+
+    has_tiles = any(not _is_chat_strip(n) and not _is_stage_placeholder(n) for n in leaves)
+    has_stage = any(_is_stage_placeholder(n) for n in leaves)
+    has_chat = any(_is_chat_strip(n) for n in leaves)
+
+    # 1. If 0 active desktop tiles on left, show the 85% stage dashboard so left pane stays anchored
+    if not has_tiles and not has_stage:
+        if has_chat:
+            ch_node = next(n for n in leaves if _is_chat_strip(n))
+            _i3_run(f"[con_id={ch_node['id']}] focus; split h")
+        stage_bin = str(HOME / ".local/bin/alex-hands-stage")
+        subprocess.Popen(
+            [
+                alacritty, "--title", "alex-hands-stage", "--class", "alex-hands-stage,alex-hands-stage",
+                "-o", 'window.decorations="None"', "-o", "window.padding.x=8", "-o", "window.padding.y=6",
+                "-o", 'colors.primary.background="#0b0d10"', "-o", 'colors.primary.foreground="#cfd6e3"',
+                "-o", "font.size=10", "-e", stage_bin,
+            ],
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            t2 = _i3_tree()
+            ws2 = _i3_find_ws(t2, ws_num=ws_num) if t2 else None
+            lv2: list[dict[str, Any]] = []
+            if ws2:
+                _i3_collect_leaves(ws2, lv2)
+            st_node = next((n for n in lv2 if _is_stage_placeholder(n)), None)
+            if st_node:
+                _i3_run(f'[con_id={st_node["id"]}] mark --add "mosaic-stage"; [con_id={st_node["id"]}] move left')
+                break
+            time.sleep(0.06)
+
+    # 2. Dock the REAL Arca Firecracker Alex app (http://alex.localhost:18088/) in the 15% right strip
+    if not has_chat:
+        ARCA_ALEX_PROFILE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        t3 = _i3_tree()
+        ws3 = _i3_find_ws(t3, ws_num=ws_num) if t3 else None
+        lv3: list[dict[str, Any]] = []
+        if ws3:
+            _i3_collect_leaves(ws3, lv3)
+        if lv3:
+            _i3_run(f"[con_id={lv3[0]['id']}] focus; split h")
+        subprocess.Popen(
+            [
+                chrome,
+                f"--app={ARCA_ALEX_URL}",
+                "--profile-directory=Default",
+                "--ozone-platform=x11",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-features=Translate",
+            ],
+            env={k: v for k, v in env.items() if k not in ("WAYLAND_DISPLAY", "WAYLAND_SOCKET")},
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            t4 = _i3_tree()
+            ws4 = _i3_find_ws(t4, ws_num=ws_num) if t4 else None
+            lv4: list[dict[str, Any]] = []
+            if ws4:
+                _i3_collect_leaves(ws4, lv4)
+            ch_node = next((n for n in lv4 if _is_chat_strip(n)), None)
+            if ch_node:
+                fmt = "<span foreground='#4fd1c5'><b>● ALEX HANDS · ARCA</b></span>  <span foreground='#8b95a7'>Firecracker · 15%</span>"
+                _i3_run(
+                    f'[con_id={ch_node["id"]}] mark --add "chat-strip"; '
+                    f'[con_id={ch_node["id"]}] move right; '
+                    f'[con_id={ch_node["id"]}] title_format "{fmt}"; '
+                    f'[con_id={ch_node["id"]}] resize set width 15 ppt'
+                )
+                break
+            time.sleep(0.08)
+    else:
+        _i3_pin_chat_strip_15pct()
+
+    print(f"Cockpit ready on workspace {ws_num}: 85% left mosaic | 15% right REAL Arca Firecracker Alex ({ARCA_ALEX_URL}, boot={hz.get('boot_id')})")
+    return 0
+
+
+def set_slot_state(slot_id: str, state: str, note: str | None = None) -> dict[str, Any]:
+    if state not in TALLY:
+        raise ValueError(f"Invalid state '{state}'. Choose: {', '.join(TALLY)}")
+    data = load_slot(slot_id, prune=True)
+    if not data:
+        raise ValueError(f"Slot '{slot_id}' not found.")
+    data["state"] = state
+    if note is not None:
+        data["note"] = note[:120]
+    data["updated_at"] = time.time()
+    _write_json_atomic(slot_path(slot_id), data)
+    emit_event("state", slot_id, state=state, note=data["note"])
+    _apply_i3_tally(data)
+    sync_multiview_state(include_i3=True)
+    return data
+
+
+def focus_slot(slot_id: str, solo: bool = False) -> bool:
+    win = _i3_slot_windows(_i3_tree()).get(slot_id)
+    if not win or not win.get("con_id"):
+        if not attach_slot(slot_id):
+            return False
+        win = _i3_slot_windows(_i3_tree()).get(slot_id)
+        if not win or not win.get("con_id"):
+            return False
+    cid = win["con_id"]
+    if solo:
+        _i3_run(f"[con_id={cid}] focus; fullscreen enable")
+    else:
+        _i3_run(f"[all] fullscreen disable; [con_id={cid}] focus")
+    emit_event("solo" if solo else "focus", slot_id)
+    sync_multiview_state(include_i3=True)
+    return True
+
+
+def cut_multiview() -> bool:
+    ok = _i3_run("[all] fullscreen disable")
+    emit_event("multiview", "*")
+    sync_multiview_state(include_i3=True)
+    return ok
+
+
+def next_alert() -> str | None:
+    snap = sync_multiview_state(include_i3=True)
+    candidates = sorted(
+        snap["slots"],
+        key=lambda s: (-s["priority"], s["focused"], s["index"]),
+    )
+    if not candidates:
+        return None
+    target = candidates[0]
+    focus_slot(target["id"], solo=False)
+    return target["id"]
+
+
+def rebalance_multiview() -> int:
+    """Re-open/re-tile all live slots into an even 2D mosaic on the current i3 workspace."""
+    slots = load_slots(prune=True)
+    win_map = _i3_slot_windows(_i3_tree())
+    _i3_run("[all] fullscreen disable")
+    for w in win_map.values():
+        if w.get("con_id"):
+            _i3_run(f"[con_id={w['con_id']}] kill")
+    time.sleep(0.15)
+    for s in slots:
+        attach_slot(s["id"])
+        time.sleep(0.12)
+    return len(slots)
+
+
+def kill_focused_i3() -> int:
+    tree = _i3_tree()
+    if not tree:
+        return 1
+
+    def find_focused(node: dict[str, Any]) -> dict[str, Any] | None:
+        if node.get("focused"):
+            return node
+        for c in node.get("nodes", []) + node.get("floating_nodes", []):
+            r = find_focused(c)
+            if r:
+                return r
+        return None
+
+    node = find_focused(tree) or {}
+    sid = None
+    for mk in node.get("marks") or []:
+        if mk.startswith("alex:"):
+            sid = mk[5:]
+            break
+    if not sid:
+        m = TITLE_ID_RE.search(node.get("name") or "")
+        if m:
+            sid = m.group(1)
+    if sid and kill_slot(sid):
+        print(f"Killed focused slot {sid}")
+        return 0
+    return 1
+
+
+def spawn_slot(
+    slot_id: str | None = None,
+    purpose: str = "",
+    geometry: str = DEFAULT_GEOMETRY,
+    chrome: bool = False,
+    url: str | None = None,
+    ttl_secs: int = DEFAULT_TTL,
+    fixed_size: bool = False,
+    state: str | None = None,
+    cmd: str | None = None,
+    die_with_cmd: bool = False,
+) -> dict[str, Any]:
+    ensure_dirs()
+    if not GEOM_RE.match(geometry):
+        raise ValueError(f"Invalid geometry '{geometry}' (expected WxH, e.g. 1280x800)")
+    lock_file = SOCK_DIR / "alloc.lock"
+    with open(lock_file, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        sid = make_slot_id(slot_id)
+        disp_num, vnc_port, cdp_port = allocate_display(want_chrome=chrome)
+        spec_file = STATE_DIR / f"spec-{sid}.json"
+        log_dir = LOG_ROOT / sid
+        spec = {
+            "id": sid, "purpose": purpose, "display_num": disp_num, "display": f":{disp_num}",
+            "geometry": geometry, "fixed_size": fixed_size, "vnc_port": vnc_port,
+            "cdp_port": cdp_port, "cua_socket": str(SOCK_DIR / f"{sid}.sock"),
+            "cua_pid_file": str(SOCK_DIR / f"{sid}.pid"), "profile_dir": f"/tmp/alex-desktop-{sid}",
+            "log_dir": str(log_dir), "ttl_secs": ttl_secs, "url": url, "state": state,
+            "cmd": cmd, "die_with_cmd": die_with_cmd,
+        }
+        spec_file.write_text(json.dumps(spec), encoding="utf-8")
+        # Write placeholder slot file under lock so concurrent spawners reserve disp_num/cdp_port
+        _write_json_atomic(slot_path(sid), {
+            "id": sid, "display_num": disp_num, "display": f":{disp_num}",
+            "vnc_port": vnc_port, "cdp_port": cdp_port, "supervisor_pid": os.getpid(),
+            "ready": False, "started_at": time.time(),
+        })
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "_supervise", str(spec_file)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    deadline = time.monotonic() + 14.0
+    meta_file = slot_path(sid)
+    while time.monotonic() < deadline:
+        if meta_file.exists():
+            try:
+                data = json.loads(meta_file.read_text(encoding="utf-8"))
+                if data.get("ready"):
+                    sync_multiview_state(include_i3=False)
+                    return data
+            except Exception:
+                pass
+        if proc.poll() is not None:
+            err_log = log_dir / "supervisor-error.log"
+            detail = err_log.read_text(encoding="utf-8").strip() if err_log.exists() else f"exit={proc.returncode}"
+            raise RuntimeError(f"Desktop '{sid}' failed to start: {detail}")
+        time.sleep(0.08)
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except OSError:
+        pass
+    raise RuntimeError(f"Timed out waiting for desktop '{sid}' (logs: {log_dir})")
+
+
+def kill_slot(slot_id: str) -> bool:
+    data = load_slot(slot_id, prune=True)
+    if data is None:
+        return False
+    pgid = data.get("pgid")
+    sup_pid = data.get("supervisor_pid")
+    try:
+        os.killpg(int(pgid or sup_pid), signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline and pid_alive(sup_pid):
+        time.sleep(0.06)
+    if pid_alive(sup_pid):
+        try:
+            os.killpg(int(pgid or sup_pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        time.sleep(0.08)
+    _cleanup_files(data)
+    slot_path(slot_id).unlink(missing_ok=True)
+    snap = sync_multiview_state(include_i3=False)
+    # If 0 live tiles remain and the 15% chat strip is open on ws 2, restore left 85% stage (locked)
+    if snap["count"] == 0:
+        ensure_dirs()
+        with open(SOCK_DIR / "attach.lock", "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            if not load_slots(prune=True):
+                t = _i3_tree()
+                ws = _i3_find_ws(t, ws_num=2) if t else None
+                if ws:
+                    lv: list[dict[str, Any]] = []
+                    _i3_collect_leaves(ws, lv)
+                    if any(_is_chat_strip(n) for n in lv) and not any(_is_stage_placeholder(n) for n in lv):
+                        open_cockpit(ws_num=2, focus_ws=False)
+    return True
+
+
+def fmt_ttl(expires_at: float | None) -> str:
+    if expires_at is None:
+        return "∞"
+    rem = int(max(0, expires_at - time.time()))
+    m, s = divmod(rem, 60)
+    h, m = divmod(m, 60)
+    return f"{h}h{m:02d}m" if h else f"{m}m{s:02d}s"
+
+
+def _hc_tally(raw_status: str | None) -> tuple[str, str, bool, int]:
+    s = (raw_status or "").lower()
+    if s in ("error", "failed", "crashed"):
+        return TALLY["error"]
+    if s in ("waiting", "needs_input", "approval", "blocked", "prompt"):
+        return TALLY["needs_input"]
+    if s in ("stalled",):
+        return TALLY["stalled"]
+    if s in ("working", "running", "busy"):
+        return TALLY["running"]
+    if s in ("done", "completed", "ok"):
+        return TALLY["done"]
+    return TALLY["idle"]
+
+
+def run_hc_wall(args: argparse.Namespace) -> int:
+    hc_bin = shutil.which("hc")
+    if not hc_bin:
+        print("hc not found in PATH.", file=sys.stderr)
+        return 1
+    raw = subprocess.check_output([hc_bin, "ls", "--json"], text=True)
+    data = json.loads(raw)
+    terms = data.get("terminals") or []
+    allowed_status = {x.strip().lower() for x in args.status.split(",") if x.strip()} if args.status else None
+
+    picked = []
+    for t in terms:
+        addr = t.get("address") or ""
+        agent = (t.get("agent") or "").lower()
+        status = (t.get("status") or ("running" if agent in ("bash", "zsh") else "idle")).lower()
+        if args.local_only and "/" in addr:
+            continue
+        if not args.all_shells and agent in ("bash", "zsh", "sh", "fish") and status in ("idle", "running", ""):
+            continue
+        if allowed_status and status not in allowed_status:
+            continue
+        badge, color, urgent, prio = _hc_tally(status)
+        picked.append((prio, -(int(t.get("turn") or 0)), addr, agent, status, badge, color, urgent, t.get("name") or "", t.get("where") or ""))
+
+    picked.sort(key=lambda x: (-x[0], x[1], x[2]))
+    picked = picked[: max(1, min(args.limit, 20))]
+
+    if args.dry_run:
+        if not picked:
+            print("No matching hc terminals.")
+            return 0
+        print(f"Would tile {len(picked)} hc terminal(s) on workspace {args.ws}:")
+        for _, _, addr, agent, status, badge, _, _, name, where in picked:
+            print(f"  [{badge:<5}] {addr:<12} {agent:<12} {name or where[:40]}")
+        return 0
+
+    alacritty = shutil.which("alacritty")
+    if not alacritty:
+        print("alacritty not installed. Run: sudo apt install -y alacritty", file=sys.stderr)
+        return 1
+    disp = _host_display()
+    if not disp:
+        print("No host X11 display found.", file=sys.stderr)
+        return 1
+
+    _i3_run('[class="alex-hc"] kill')
+    _i3_run(f"workspace number {args.ws}")
+    time.sleep(0.15)
+
+    font_size = 10.0 if len(picked) <= 4 else (9.0 if len(picked) <= 9 else 8.0)
+    tail_bin = str(Path.home() / ".local" / "bin" / "alex-hc-tail")
+    env = dict(os.environ)
+    env["DISPLAY"] = disp
+    env.pop("WAYLAND_DISPLAY", None)
+    env.pop("WAYLAND_SOCKET", None)
+    env["WINIT_UNIX_BACKEND"] = "x11"
+
+    for _, _, addr, agent, status, badge, color, urgent, name, _ in picked:
+        _i3_prepare_split(ws_num=args.ws)
+        label = name or agent or addr
+        win_title = f"alex-hc:{addr}"
+        inner = [hc_bin, "attach", addr] if args.attach else [tail_bin, addr, "2.0"]
+        cmd = [
+            alacritty,
+            "--title", win_title,
+            "--class", "alex-hc,alex-hc",
+            "-o", 'window.decorations="None"',
+            "-o", "window.padding.x=4",
+            "-o", "window.padding.y=2",
+            "-o", 'colors.primary.background="#0b0d10"',
+            "-o", 'colors.primary.foreground="#cfd6e3"',
+            "-o", f"font.size={font_size}",
+            "-e", *inner,
+        ]
+        subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        # Apply crisp UMD Pango title_format once mapped
+        deadline = time.monotonic() + 2.0
+        safe_title = win_title.replace('"', '\\"')
+        fmt = f"<span foreground='{color}'><b>● {badge}</b></span>  <b>{xml_escape(addr)}</b> · {xml_escape(label[:24])}".replace('"', '\\"')
+        urg = "urgent enable" if urgent else "urgent disable"
+        while time.monotonic() < deadline:
+            tree = _i3_tree()
+            if tree and json.dumps(tree).find(win_title) != -1:
+                _i3_run(f'[title="^{safe_title}$"] title_format "{fmt}"; [title="^{safe_title}$"] {urg}')
+                break
+            time.sleep(0.06)
+
+    print(f"Tiled {len(picked)} hc terminal(s) on workspace {args.ws} (font {font_size}pt).")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="alex-desktop", description="Ephemeral desktop pool + Sentinela multiview")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_spawn = sub.add_parser("spawn", help="Spawn an ephemeral desktop slot")
+    p_spawn.add_argument("--id")
+    p_spawn.add_argument("--purpose", default="")
+    p_spawn.add_argument("--geometry", default=DEFAULT_GEOMETRY)
+    p_spawn.add_argument("--fixed", action="store_true")
+    p_spawn.add_argument("--chrome", action="store_true")
+    p_spawn.add_argument("--url")
+    p_spawn.add_argument("--state", choices=list(TALLY))
+    p_spawn.add_argument("--ttl", type=int, default=DEFAULT_TTL)
+    p_spawn.add_argument("--cmd")
+    p_spawn.add_argument("--die-with-cmd", action="store_true")
+    p_spawn.add_argument("--no-attach", action="store_true")
+    p_spawn.add_argument("--view-only", action="store_true")
+    p_spawn.add_argument("--json", action="store_true")
+
+    p_run = sub.add_parser("run", help="Spawn desktop, run command, then auto-destroy")
+    p_run.add_argument("--id")
+    p_run.add_argument("--purpose", default="")
+    p_run.add_argument("--geometry", default=DEFAULT_GEOMETRY)
+    p_run.add_argument("--fixed", action="store_true")
+    p_run.add_argument("--chrome", action="store_true")
+    p_run.add_argument("--url")
+    p_run.add_argument("--ttl", type=int, default=DEFAULT_TTL)
+    p_run.add_argument("--no-attach", action="store_true")
+    p_run.add_argument("rest", nargs=argparse.REMAINDER)
+
+    p_state = sub.add_parser("state", help="Set broadcast tally state on a slot")
+    p_state.add_argument("id")
+    p_state.add_argument("state", choices=list(TALLY))
+    p_state.add_argument("--note", default=None)
+
+    p_focus = sub.add_parser("focus", help="Focus a slot tile in multiview")
+    p_focus.add_argument("id")
+
+    p_solo = sub.add_parser("solo", help="Cut a slot tile fullscreen (Program/Solo)")
+    p_solo.add_argument("id")
+
+    sub.add_parser("multi", help="Cut back to full auto-multiview grid")
+    sub.add_parser("next-alert", help="Jump to highest-priority alert/active slot")
+    sub.add_parser("rebalance", help="Re-tile all live slots into a clean 2D mosaic")
+    sub.add_parser("tree", help="Print live multiview.json snapshot for Sentinela")
+
+    p_cockpit = sub.add_parser("cockpit", help="Open/focus the 85%% left mosaic + 15%% right permanent Alex chat strip")
+    p_cockpit.add_argument("--ws", type=int, default=2)
+    p_cockpit.add_argument("--no-focus", action="store_true")
+
+    p_attach = sub.add_parser("attach", help="Open native viewer tile for a slot")
+    p_attach.add_argument("id")
+    p_attach.add_argument("--view-only", action="store_true")
+    p_attach.add_argument("--clipboard", action="store_true")
+
+    p_list = sub.add_parser("list", help="List active slots")
+    p_list.add_argument("--json", action="store_true")
+
+    p_status = sub.add_parser("status", help="Inspect one slot")
+    p_status.add_argument("id")
+
+    p_mcp = sub.add_parser("mcp", help="Run cua-driver MCP stdio bound to a slot")
+    p_mcp.add_argument("id")
+
+    p_kill = sub.add_parser("kill", help="Kill and clean up slot(s)")
+    p_kill.add_argument("id", nargs="?")
+    p_kill.add_argument("--all", action="store_true")
+
+    sub.add_parser("kill-focused", help="Kill the slot currently focused in i3")
+
+    p_hc = sub.add_parser("hc-wall", help="Tile live herdr-core (hc) terminals as a Rust alacritty multiview")
+    p_hc.add_argument("--limit", type=int, default=16, help="Max tiles (default 16 = 4x4)")
+    p_hc.add_argument("--ws", type=int, default=3, help="Target i3 workspace (default 3)")
+    p_hc.add_argument("--all-shells", action="store_true", help="Include plain bash/zsh shells")
+    p_hc.add_argument("--local-only", action="store_true", help="Exclude remote hc machines (e.g. mac/)")
+    p_hc.add_argument("--status", help="Comma-separated status filter (e.g. error,working)")
+    p_hc.add_argument("--attach", action="store_true", help="Use interactive `hc attach` instead of read-only tail")
+    p_hc.add_argument("--dry-run", action="store_true", help="Print selected terminals without opening windows")
+
+    sub.add_parser("hc-wall-clear", help="Close all alex-hc tile windows (does NOT kill hc agents)")
+
+    p_sup = sub.add_parser("_supervise")
+    p_sup.add_argument("spec")
+
+    args = parser.parse_args()
+
+    if args.command == "_supervise":
+        return supervise(args.spec)
+    if args.command == "spawn":
+        data = spawn_slot(
+            slot_id=args.id, purpose=args.purpose, geometry=args.geometry,
+            chrome=args.chrome, url=args.url, ttl_secs=args.ttl, fixed_size=args.fixed,
+            state=args.state, cmd=args.cmd, die_with_cmd=args.die_with_cmd,
+        )
+        if not args.no_attach:
+            attach_slot(data["id"], view_only=args.view_only)
+        if args.json:
+            print(json.dumps(data, indent=2))
+        else:
+            print(f"Spawned {data['id']} on {data['display']} [{data['state'].upper()}] (VNC 127.0.0.1:{data['vnc_port']})")
+            print(f"  cua_socket: {data['cua_socket']}")
+            if data.get("cdp_port"):
+                print(f"  cdp:        http://127.0.0.1:{data['cdp_port']}")
+        return 0
+    if args.command == "run":
+        cmd_argv = list(args.rest)
+        if cmd_argv and cmd_argv[0] == "--":
+            cmd_argv = cmd_argv[1:]
+        if not cmd_argv:
+            print("Usage: alex-desktop run [opts] -- <command...>", file=sys.stderr)
+            return 2
+        data = spawn_slot(
+            slot_id=args.id, purpose=args.purpose or " ".join(cmd_argv[:4]),
+            geometry=args.geometry, chrome=args.chrome, url=args.url,
+            ttl_secs=args.ttl, fixed_size=args.fixed, state="running",
+        )
+        if not args.no_attach:
+            attach_slot(data["id"])
+        try:
+            env = dict(os.environ)
+            env["ALEX_DESKTOP_ID"] = data["id"]
+            env["ALEX_DESKTOP_DISPLAY"] = data["display"]
+            env["ALEX_DESKTOP_CUA_SOCKET"] = data["cua_socket"]
+            if data.get("cdp_port"):
+                env["ALEX_DESKTOP_CDP_PORT"] = str(data["cdp_port"])
+            rc = subprocess.call(cmd_argv, env=env)
+            try:
+                set_slot_state(data["id"], "done" if rc == 0 else "error", f"exit={rc}")
+            except Exception:
+                pass
+            return rc
+        finally:
+            kill_slot(data["id"])
+    if args.command == "state":
+        data = set_slot_state(args.id, args.state, args.note)
+        print(f"{data['id']} -> {data['state'].upper()}" + (f" ({data['note']})" if data.get("note") else ""))
+        return 0
+    if args.command == "focus":
+        return 0 if focus_slot(args.id, solo=False) else 1
+    if args.command == "solo":
+        return 0 if focus_slot(args.id, solo=True) else 1
+    if args.command == "multi":
+        return 0 if cut_multiview() else 1
+    if args.command == "next-alert":
+        sid = next_alert()
+        if sid:
+            print(sid)
+            return 0
+        return 1
+    if args.command == "rebalance":
+        print(f"Rebalanced {rebalance_multiview()} slot(s).")
+        return 0
+    if args.command == "tree":
+        print(json.dumps(sync_multiview_state(include_i3=True), indent=2))
+        return 0
+    if args.command == "cockpit":
+        return open_cockpit(ws_num=args.ws, focus_ws=not args.no_focus)
+    if args.command == "attach":
+        return 0 if attach_slot(args.id, view_only=args.view_only, share_clipboard=args.clipboard) else 1
+    if args.command == "list":
+        slots = load_slots(prune=True)
+        if args.json:
+            print(json.dumps(slots, indent=2))
+        elif not slots:
+            print("No active ephemeral desktops.")
+        else:
+            hdr = f"{'ID':<12} {'STATE':<11} {'DISP':<6} {'VNC':<6} {'CDP':<6} {'TTL':<8} PURPOSE / NOTE"
+            print(hdr)
+            print("-" * len(hdr))
+            for s in slots:
+                cdp = str(s["cdp_port"]) if s.get("cdp_port") else "-"
+                info = s.get("note") or s.get("purpose") or ""
+                print(f"{s['id']:<12} {s.get('state','idle').upper():<11} {s['display']:<6} {s['vnc_port']:<6} {cdp:<6} {fmt_ttl(s.get('expires_at')):<8} {info}")
+        return 0
+    if args.command == "status":
+        data = load_slot(args.id, prune=True)
+        if not data:
+            print(f"Slot '{args.id}' not found.", file=sys.stderr)
+            return 1
+        print(json.dumps(data, indent=2))
+        return 0
+    if args.command == "mcp":
+        data = load_slot(args.id, prune=True)
+        if not data:
+            print(f"Slot '{args.id}' not found.", file=sys.stderr)
+            return 1
+        os.execv(shutil.which("cua-driver") or "cua-driver", ["cua-driver", "mcp", "--socket", data["cua_socket"]])
+    if args.command == "kill":
+        if args.all:
+            n = sum(1 for s in load_slots(prune=True) if kill_slot(s["id"]))
+            print(f"Killed {n} slot(s)." if n else "No active slots.")
+            return 0
+        if not args.id:
+            print("Provide a slot id or --all.", file=sys.stderr)
+            return 2
+        if kill_slot(args.id):
+            print(f"Killed {args.id}")
+            return 0
+        print(f"Slot '{args.id}' not found.", file=sys.stderr)
+        return 1
+    if args.command == "kill-focused":
+        return kill_focused_i3()
+    if args.command == "hc-wall-clear":
+        _i3_run('[class="alex-hc"] kill')
+        print("Cleared hc-wall tiles (hc agents untouched).")
+        return 0
+    if args.command == "hc-wall":
+        return run_hc_wall(args)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
