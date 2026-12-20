@@ -26,7 +26,13 @@
 *.sqlite
 *.sqlite3
 *.db
-runtime/
+# Versioned host actuator lives in runtime/; block private runtime state & traces
+runtime/state/
+runtime/trajectories/
+runtime/desktops/
+runtime/logs/
+runtime/socks/
+runtime/*.jsonl
 voice-raw/
 pet-drafts/
 traces/
