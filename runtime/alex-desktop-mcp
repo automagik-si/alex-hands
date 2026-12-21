@@ -1115,6 +1115,26 @@ def _dispatch_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 # Shared MCP JSON-RPC 2.0 dispatcher + stdio & Streamable HTTP transports
 # ---------------------------------------------------------------------------
 
+def visible_tools() -> list[dict[str, Any]]:
+    """Return non-overlapping Hands tools for `tools/list`.
+
+    Void metaverse navigation/chat/sense live natively in the dedicated `void` MCP v2
+    (`void_sense`, `void_pilot`, `void_talk`, `void_view`, `void_admin`), and OSWorld
+    benchmark helpers are hidden unless opted in via env flags.
+    """
+    include_void = os.environ.get("ALEX_HANDS_INCLUDE_VOID_ALIASES", "").lower() in ("1", "true", "yes")
+    include_osworld = os.environ.get("ALEX_HANDS_INCLUDE_OSWORLD", "").lower() in ("1", "true", "yes")
+    out: list[dict[str, Any]] = []
+    for t in TOOLS:
+        name = str(t.get("name") or "")
+        if name.startswith("void_") and not include_void:
+            continue
+        if name.startswith("osworld_") and not include_osworld:
+            continue
+        out.append(t)
+    return out
+
+
 def dispatch_rpc(req: dict[str, Any]) -> dict[str, Any] | None:
     req_id = req.get("id")
     method = req.get("method")
@@ -1133,13 +1153,17 @@ def dispatch_rpc(req: dict[str, Any]) -> dict[str, Any] | None:
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "alex-desktop-mcp", "version": "0.4.0"},
+                    "serverInfo": {"name": "alex-desktop-mcp", "version": "0.5.0"},
+                    "instructions": (
+                        "Desktop & terminal hands for external OS apps, Chrome CDP slots, and `hc` terminals. "
+                        "For Void Matrix flight/perception/chat, use the dedicated `void` MCP (`void_pilot`, `void_sense`, `void_talk`, `void_view`)."
+                    ),
                 },
             }
         if method == "ping":
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": visible_tools()}}
         if method == "tools/call":
             tname = str(params.get("name") or "")
             targs = params.get("arguments") or {}
