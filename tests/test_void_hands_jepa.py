@@ -390,47 +390,59 @@ class TestRuntimeScriptsAndMcp(unittest.TestCase):
             backups = list(bin_dir.glob("alex-hands.bak.*"))
             self.assertEqual(len(backups), 1)
 
-    def test_mcp_tool_list_has_19_tools_backwards_compatible(self) -> None:
+    def test_mcp_tool_list_default_11_clean_and_opt_in_19(self) -> None:
         mod = _load_mcp_module()
-        resp = mod.dispatch_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-        tools = resp["result"]["tools"]
-        names = [t["name"] for t in tools]
-        self.assertEqual(len(names), 19, f"expected 19 tools, got {len(names)}: {names}")
+        old_void = os.environ.pop("ALEX_HANDS_INCLUDE_VOID_ALIASES", None)
+        old_osw = os.environ.pop("ALEX_HANDS_INCLUDE_OSWORLD", None)
+        try:
+            resp = mod.dispatch_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+            names = [t["name"] for t in resp["result"]["tools"]]
+            expected_clean_11 = {
+                "desktop_spawn",
+                "desktop_list",
+                "desktop_cdp",
+                "desktop_call",
+                "desktop_state",
+                "desktop_navigate",
+                "desktop_kill",
+                "desktop_exec",
+                "hc_list",
+                "hc_read",
+                "hc_send",
+            }
+            self.assertEqual(set(names), expected_clean_11, f"default tools must be 11 clean non-overlapping Hands tools, got {names}")
 
-        expected_existing_14 = {
-            "desktop_spawn",
-            "desktop_list",
-            "desktop_cdp",
-            "desktop_call",
-            "desktop_state",
-            "desktop_navigate",
-            "desktop_kill",
-            "desktop_exec",
-            "osworld_list_tasks",
-            "osworld_prepare_slot",
-            "osworld_grade_slot",
-            "hc_list",
-            "hc_read",
-            "hc_send",
-        }
-        expected_new_5 = {"void_ui", "void_clients", "void_walk", "void_say", "void_world"}
-        self.assertEqual(set(names), expected_existing_14 | expected_new_5)
+            os.environ["ALEX_HANDS_INCLUDE_VOID_ALIASES"] = "1"
+            os.environ["ALEX_HANDS_INCLUDE_OSWORLD"] = "1"
+            resp_all = mod.dispatch_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            tools_all = resp_all["result"]["tools"]
+            names_all = [t["name"] for t in tools_all]
+            self.assertEqual(len(names_all), 19, f"opt-in tools must expose all 19 tools, got {len(names_all)}: {names_all}")
 
-        void_ui_tool = next(t for t in tools if t["name"] == "void_ui")
-        self.assertEqual(
-            set(void_ui_tool["inputSchema"]["properties"]["op"]["enum"]),
-            {
-                "read_ui_state",
-                "toggle_metal",
-                "toggle_fork",
-                "toggle_25d",
-                "frame_office",
-                "open_dm",
-                "close_dm",
-                "set_draft",
-                "read_draft",
-            },
-        )
+            void_ui_tool = next(t for t in tools_all if t["name"] == "void_ui")
+            self.assertEqual(
+                set(void_ui_tool["inputSchema"]["properties"]["op"]["enum"]),
+                {
+                    "read_ui_state",
+                    "toggle_metal",
+                    "toggle_fork",
+                    "toggle_25d",
+                    "frame_office",
+                    "open_dm",
+                    "close_dm",
+                    "set_draft",
+                    "read_draft",
+                },
+            )
+        finally:
+            if old_void is None:
+                os.environ.pop("ALEX_HANDS_INCLUDE_VOID_ALIASES", None)
+            else:
+                os.environ["ALEX_HANDS_INCLUDE_VOID_ALIASES"] = old_void
+            if old_osw is None:
+                os.environ.pop("ALEX_HANDS_INCLUDE_OSWORLD", None)
+            else:
+                os.environ["ALEX_HANDS_INCLUDE_OSWORLD"] = old_osw
 
     def test_e2e_mock_void_http_and_predictor_mjs_compat(self) -> None:
         mod = _load_mcp_module()
